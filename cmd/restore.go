@@ -157,7 +157,7 @@ func restoreAllProjects(storeDir, machineName string, force, dryRun bool, reg *r
 
 // restoreProjectFiles re-creates the symlinks for one project's tracked files
 // under root, refreshes the .git/info/exclude entries, and persists via the
-// shared ritual only when something actually changed (so an idempotent re-run
+// shared ritual only when a link or the recorded location changed (so an idempotent re-run
 // neither writes the registry nor creates an empty commit). It returns the
 // number of files that were (re)linked.
 func restoreProjectFiles(storeDir, key, root, machineName string, force bool, reg *registry.Registry, projEntry *registry.Project, registryPath string, linkMode link.LinkMode, out io.Writer) (int, error) {
@@ -198,7 +198,11 @@ func restoreProjectFiles(storeDir, key, root, machineName string, force bool, re
 		}
 	}
 
-	if len(restoredPaths) > 0 {
+	// Links survive moving the project folder, so record a new location even when
+	// nothing needed relinking.
+	known := projEntry.Machines[machineName]
+	moved := known == nil || known.LocalPath != root
+	if len(restoredPaths) > 0 || moved {
 		if perr := persistChange(storeDir, key, root, "restore", machineName, reg, projEntry, registryPath, restoredPaths, out); perr != nil {
 			return 0, perr
 		}

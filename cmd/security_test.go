@@ -649,3 +649,41 @@ func TestUntrackDeleteRemovesSymlinkedOverlay(t *testing.T) {
 		t.Errorf("the linked file changed: %q", got)
 	}
 }
+
+// reset and restore --all refuse a stale path and point the user at a plain
+// restore, so that must record the new location even when every link still works.
+func TestRestoreRecordsMovedProject(t *testing.T) {
+	keepCwd(t)
+	base, storeDir := newStore(t)
+	projDir := filepath.Join(base, "old")
+	mustWrite(t, filepath.Join(projDir, "CLAUDE.md"), "# A\n")
+	makeProjectWithRemote(t, projDir)
+	if err := os.Chdir(projDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.RunTrack([]string{"CLAUDE.md"}, storeDir, testMachine, false, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(base, "new")
+	if err := os.Rename(projDir, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(moved); err != nil {
+		t.Fatal(err)
+	}
+	reset := func() error {
+		return cmd.RunReset(storeDir, testMachine, true, false, false, strings.NewReader(""), io.Discard)
+	}
+	if err := reset(); err == nil {
+		t.Fatal("want reset to refuse the stale path")
+	}
+	if err := cmd.RunRestore(storeDir, testMachine, false, false, false, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if err := reset(); err != nil {
+		t.Fatalf("reset after restore: %v", err)
+	}
+	if got := mustRead(t, filepath.Join(moved, "CLAUDE.md")); got != "# A\n" || isSymlink(t, filepath.Join(moved, "CLAUDE.md")) {
+		t.Errorf("file not restored: %q", got)
+	}
+}
