@@ -86,6 +86,9 @@ homebrew_casks:
       clean those up. Before uninstalling, run `aimd reset` to restore every tracked
       file in every project on this machine back to a real file.
 
+      After `aimd reset` those private files are no longer hidden from git. Check
+      `git status` before running `git add .` in your projects.
+
 nfpms:
   - vendor: CyberSecAuto-Labs
     homepage: "https://github.com/CyberSecAuto-Labs/aimd"
