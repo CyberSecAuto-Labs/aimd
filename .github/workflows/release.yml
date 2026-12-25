@@ -3,6 +3,8 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # Started by the tag workflow, or by hand to retry a release: pick the tag as ref.
+  workflow_dispatch:
 
 # Each job asks for what it needs. Only the last one can publish.
 permissions:
@@ -22,6 +24,13 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Require a version tag
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/v*) ;;
+            *) echo "::error::$GITHUB_REF is not a version tag"; exit 1 ;;
+          esac
 
       - name: Require a commit on main
         run: |
