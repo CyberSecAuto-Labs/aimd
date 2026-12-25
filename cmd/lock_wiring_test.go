@@ -65,9 +65,9 @@ func TestMutatingCommand_WaitsForStoreLock(t *testing.T) {
 	}()
 
 	select {
-	case <-done:
+	case err := <-done:
 		_ = held.Release()
-		t.Fatal("RunTrack completed while the store was locked by another holder")
+		t.Fatalf("RunTrack completed while the store was locked by another holder (err: %v)", err)
 	case <-time.After(300 * time.Millisecond):
 		// Expected: blocked waiting on the lock.
 	}
@@ -135,9 +135,9 @@ func TestResolve_WaitsForStoreLock(t *testing.T) {
 	}()
 
 	select {
-	case <-done:
+	case err := <-done:
 		_ = held.Release()
-		t.Fatal("RunResolve ran while the store was locked by another holder")
+		t.Fatalf("RunResolve ran while the store was locked by another holder (err: %v)", err)
 	case <-time.After(300 * time.Millisecond):
 		// Expected: blocked waiting on the lock.
 	}
@@ -178,9 +178,9 @@ func TestReset_WaitsForStoreLock(t *testing.T) {
 	}()
 
 	select {
-	case <-done:
+	case err := <-done:
 		_ = held.Release()
-		t.Fatal("RunReset ran while the store was locked by another holder")
+		t.Fatalf("RunReset ran while the store was locked by another holder (err: %v)", err)
 	case <-time.After(300 * time.Millisecond):
 		// Expected: blocked waiting on the lock.
 	}
