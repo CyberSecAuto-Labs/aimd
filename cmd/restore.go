@@ -138,6 +138,10 @@ func restoreAllProjects(storeDir, machineName string, force, dryRun bool, reg *r
 	var totalFiles, doneProjects int
 	for _, p := range local {
 		name := displayOr(p.proj.DisplayName, p.key)
+		if err := project.VerifyCheckout(p.localPath, p.key); err != nil {
+			_, _ = fmt.Fprintf(out, "⚠ %s: skipped — %v. If you moved it, run `aimd restore` from its new location.\n", name, err)
+			continue
+		}
 		n, err := restoreProjectFiles(storeDir, p.key, p.localPath, machineName, force, reg, p.proj, registryPath, linkMode, out)
 		if err != nil {
 			_, _ = fmt.Fprintf(out, "⚠ %s: %v\n", name, err)
@@ -157,13 +161,25 @@ func restoreAllProjects(storeDir, machineName string, force, dryRun bool, reg *r
 // neither writes the registry nor creates an empty commit). It returns the
 // number of files that were (re)linked.
 func restoreProjectFiles(storeDir, key, root, machineName string, force bool, reg *registry.Registry, projEntry *registry.Project, registryPath string, linkMode link.LinkMode, out io.Writer) (int, error) {
+	// Check every file before changing any, so a refusal leaves nothing half done.
+	for _, tf := range projEntry.Tracked {
+		if err := checkTrackedPath(tf.Path); err != nil {
+			return 0, err
+		}
+		if err := checkProjectParents(root, tf.Path); err != nil {
+			return 0, err
+		}
+		if _, err := store.CheckOverlay(storeDir, key, tf.Path); err != nil {
+			return 0, fmt.Errorf("checking the store: %w", err)
+		}
+	}
+	excludePath, err := project.ExcludePath(root)
+	if err != nil {
+		return 0, fmt.Errorf("preparing to hide files from git: %w", err)
+	}
+
 	var restoredPaths []string
 	for _, tf := range projEntry.Tracked {
-		// Reject a registry path that escapes the project root before any file op.
-		if pathEscapesRoot(tf.Path) {
-			return 0, fmt.Errorf("%s is outside the project root — skipping", tf.Path)
-		}
-
 		overlaySrc := filepath.Join(storeDir, "repos", key, tf.Path)
 		projectDst := filepath.Join(root, tf.Path)
 
@@ -176,7 +192,6 @@ func restoreProjectFiles(storeDir, key, root, machineName string, force bool, re
 		}
 	}
 
-	excludePath := filepath.Join(root, ".git", "info", "exclude")
 	for _, tf := range projEntry.Tracked {
 		if err := exclude.AppendEntry(excludePath, tf.Path); err != nil {
 			return 0, fmt.Errorf("updating .git/info/exclude for %s: %w", tf.Path, err)
@@ -219,7 +234,7 @@ func restoreFile(overlaySrc, projectDst, tfPath string, linkMode link.LinkMode, 
 	fi, lstatErr := os.Lstat(projectDst)
 
 	if os.IsNotExist(lstatErr) {
-		if err := os.MkdirAll(filepath.Dir(projectDst), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(projectDst), 0o755); err != nil { //nolint:gosec // an ordinary project folder, not private data
 			return false, fmt.Errorf("creating parent directory for %s: %w", tfPath, err)
 		}
 		if err := link.CreateLink(overlaySrc, projectDst, linkMode); err != nil {
@@ -268,7 +283,7 @@ func restoreFile(overlaySrc, projectDst, tfPath string, linkMode link.LinkMode, 
 	}
 	if err := link.CreateLink(overlaySrc, projectDst, linkMode); err != nil {
 		// Roll back: put the user's real file back from the in-memory backup.
-		if restoreErr := os.WriteFile(projectDst, backup, fi.Mode().Perm()); restoreErr != nil {
+		if restoreErr := os.WriteFile(projectDst, backup, fi.Mode().Perm()); restoreErr != nil { //nolint:gosec // puts the original back where it was
 			return false, fmt.Errorf("creating link for %s failed (%w) and restoring the real file failed: %w", tfPath, err, restoreErr)
 		}
 		return false, fmt.Errorf("creating link for %s: %w", tfPath, err)

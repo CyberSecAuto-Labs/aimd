@@ -15,6 +15,7 @@ import (
 	"github.com/CyberSecAuto-Labs/aimd/internal/lock"
 	"github.com/CyberSecAuto-Labs/aimd/internal/output"
 	"github.com/CyberSecAuto-Labs/aimd/internal/project"
+	"github.com/CyberSecAuto-Labs/aimd/internal/redact"
 	"github.com/CyberSecAuto-Labs/aimd/internal/registry"
 	"github.com/CyberSecAuto-Labs/aimd/internal/store"
 )
@@ -232,12 +233,12 @@ func printHeader(out io.Writer, storeDir, machineName string, reg *registry.Regi
 func resolveRemote(reg *registry.Registry, projects []string) string {
 	if cfgPath, err := config.DefaultPath(); err == nil {
 		if cfg, err := config.Load(cfgPath); err == nil && cfg.Remote != "" {
-			return cfg.Remote
+			return redact.URL(cfg.Remote)
 		}
 	}
 	for _, pk := range projects {
 		if p := reg.Projects[pk]; p != nil && p.RemoteURL != "" {
-			return p.RemoteURL
+			return redact.URL(p.RemoteURL)
 		}
 	}
 	return "—"
@@ -324,9 +325,9 @@ func printProject(out io.Writer, storeDir, machineName string, proj *registry.Pr
 		st := computeFileState(storeDir, key, tf.Path, overlaySrc, projectDst, linkMode)
 		note := stateNote(st)
 		if note != "" {
-			_, _ = fmt.Fprintf(out, "  %s %s    %s\n", coloredIcon(out, st), tf.Path, note)
+			_, _ = fmt.Fprintf(out, "  %s %s    %s\n", coloredIcon(out, st), output.Line(tf.Path), note)
 		} else {
-			_, _ = fmt.Fprintf(out, "  %s %s\n", coloredIcon(out, st), tf.Path)
+			_, _ = fmt.Fprintf(out, "  %s %s\n", coloredIcon(out, st), output.Line(tf.Path))
 		}
 	}
 
@@ -433,7 +434,7 @@ func printCrossMachine(out io.Writer, proj *registry.Project, machineName string
 		if m != nil && !m.LastSeen.IsZero() {
 			when = relativeTime(m.LastSeen)
 		}
-		_, _ = fmt.Fprintf(out, "  also tracked on: %s (%s)\n", name, when)
+		_, _ = fmt.Fprintf(out, "  also tracked on: %s (%s)\n", output.Line(name), when)
 	}
 }
 

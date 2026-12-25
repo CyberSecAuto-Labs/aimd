@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -15,6 +14,7 @@ import (
 
 	"github.com/CyberSecAuto-Labs/aimd/internal/config"
 	"github.com/CyberSecAuto-Labs/aimd/internal/output"
+	"github.com/CyberSecAuto-Labs/aimd/internal/redact"
 	"github.com/CyberSecAuto-Labs/aimd/internal/registry"
 	"github.com/CyberSecAuto-Labs/aimd/internal/store"
 )
@@ -88,7 +88,7 @@ func RunInit(url, storeDir, machineName, cfgPath string, yes bool, in io.Reader,
 		}
 		// Different remote — ask for confirmation unless --yes.
 		if !yes {
-			_, _ = fmt.Fprintf(out, "warning: config already exists with remote %q\nOverwrite with %q? [y/N] ", existing.Remote, url)
+			_, _ = fmt.Fprintf(out, "warning: config already exists with remote %q\nOverwrite with %q? [y/N] ", redact.URL(existing.Remote), redact.URL(url))
 			line, readErr := reader.ReadString('\n')
 			if readErr != nil && !errors.Is(readErr, io.EOF) {
 				return fmt.Errorf("reading confirmation: %w", readErr)
@@ -137,7 +137,7 @@ func RunInit(url, storeDir, machineName, cfgPath string, yes bool, in io.Reader,
 
 	// Step 8: success message.
 	_, _ = fmt.Fprintf(out, "✓ aimd store initialised\n  remote: %s\n  store:  %s\n  machine: %s\n",
-		url, storeDir, machineName)
+		redact.URL(url), storeDir, machineName)
 
 	// Step 9: point at the obvious next step.
 	printInitNextStep(out, registryPath, machineName)
@@ -177,14 +177,23 @@ func cloneOrInit(url, storeDir string) error {
 		return ensureRemote(url, storeDir)
 	}
 
-	cloneOut, err := exec.Command("git", "clone", url, storeDir).CombinedOutput()
+	// Create the folders first: git would make them readable by everyone, while a
+	// clone into an existing empty folder keeps that folder's mode.
+	if err := os.MkdirAll(storeDir, 0o700); err != nil {
+		return fmt.Errorf("creating store directory: %w", err)
+	}
+	if err := tightenPrivateDirs(storeDir); err != nil {
+		return err
+	}
+
+	cloneOut, err := store.GitCommand("clone", url, storeDir).CombinedOutput()
 	if err == nil {
 		return nil
 	}
 	// Clone failed — assume empty/new remote.
 	if initErr := gitLocalInit(url, storeDir); initErr != nil {
 		return fmt.Errorf("clone failed (%s) and local init also failed: %w",
-			strings.TrimSpace(string(cloneOut)), initErr)
+			redact.Text(strings.TrimSpace(string(cloneOut))), initErr)
 	}
 	return nil
 }
@@ -193,17 +202,17 @@ func cloneOrInit(url, storeDir string) error {
 // If origin already points to url it is a no-op. If origin exists with a
 // different URL it is updated. If no origin exists one is added.
 func ensureRemote(url, storeDir string) error {
-	out, err := exec.Command("git", "-C", storeDir, "remote", "get-url", "origin").CombinedOutput()
+	out, err := store.GitCommand("-C", storeDir, "remote", "get-url", "origin").CombinedOutput()
 	if err == nil {
 		if strings.TrimSpace(string(out)) == url {
 			return nil
 		}
-		if out, err := exec.Command("git", "-C", storeDir, "remote", "set-url", "origin", url).CombinedOutput(); err != nil {
+		if out, err := store.GitCommand("-C", storeDir, "remote", "set-url", "origin", url).CombinedOutput(); err != nil {
 			return fmt.Errorf("git remote set-url: %w — %s", err, strings.TrimSpace(string(out)))
 		}
 		return nil
 	}
-	if out, err := exec.Command("git", "-C", storeDir, "remote", "add", "origin", url).CombinedOutput(); err != nil {
+	if out, err := store.GitCommand("-C", storeDir, "remote", "add", "origin", url).CombinedOutput(); err != nil {
 		return fmt.Errorf("git remote add origin: %w — %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -211,10 +220,10 @@ func ensureRemote(url, storeDir string) error {
 
 // gitLocalInit runs `git init` in storeDir and adds url as the origin remote.
 func gitLocalInit(url, storeDir string) error {
-	if out, err := exec.Command("git", "init", "-b", "main", storeDir).CombinedOutput(); err != nil {
+	if out, err := store.GitCommand("init", "-b", "main", storeDir).CombinedOutput(); err != nil {
 		return fmt.Errorf("git init: %w — %s", err, strings.TrimSpace(string(out)))
 	}
-	if out, err := exec.Command("git", "-C", storeDir, "remote", "add", "origin", url).CombinedOutput(); err != nil {
+	if out, err := store.GitCommand("-C", storeDir, "remote", "add", "origin", url).CombinedOutput(); err != nil {
 		return fmt.Errorf("git remote add origin: %w — %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -248,23 +257,23 @@ func scaffoldStore(storeDir, registryPath string, out io.Writer) error {
 	}
 
 	// Stage all files.
-	if gitOut, err := exec.Command("git", "-C", storeDir, "add", ".").CombinedOutput(); err != nil {
+	if gitOut, err := store.GitCommand("-C", storeDir, "add", ".").CombinedOutput(); err != nil {
 		return fmt.Errorf("git add: %w — %s", err, strings.TrimSpace(string(gitOut)))
 	}
 
 	// Initial commit.
 	commitArgs := append([]string{"-C", storeDir}, store.CommitIdentityArgs...)
 	commitArgs = append(commitArgs, "commit", "-m", "init: scaffold aimd store")
-	commitCmd := exec.Command("git", commitArgs...)
+	commitCmd := store.GitCommand(commitArgs...)
 	if gitOut, err := commitCmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git commit: %w — %s", err, strings.TrimSpace(string(gitOut)))
 	}
 
 	// Push to remote — non-fatal if it fails (offline scenario).
-	pushOut, err := exec.Command("git", "-C", storeDir, "push", "origin", "HEAD:main").CombinedOutput()
+	pushOut, err := store.GitCommand("-C", storeDir, "push", "origin", "HEAD:main").CombinedOutput()
 	if err != nil {
 		_, _ = fmt.Fprintf(out, "warning: could not push to remote (offline or no upstream branch set). Run `git push` manually.\n  (%s)\n",
-			strings.TrimSpace(string(pushOut)))
+			redact.Text(strings.TrimSpace(string(pushOut))))
 	}
 
 	return nil

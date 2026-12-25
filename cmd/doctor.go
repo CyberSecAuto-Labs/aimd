@@ -12,6 +12,7 @@ import (
 	"github.com/CyberSecAuto-Labs/aimd/internal/exclude"
 	"github.com/CyberSecAuto-Labs/aimd/internal/link"
 	"github.com/CyberSecAuto-Labs/aimd/internal/output"
+	"github.com/CyberSecAuto-Labs/aimd/internal/project"
 	"github.com/CyberSecAuto-Labs/aimd/internal/registry"
 	"github.com/CyberSecAuto-Labs/aimd/internal/store"
 )
@@ -184,12 +185,12 @@ type checkResult struct {
 // Only failures gate the exit; warnings are surfaced so the summary can report
 // them without claiming an all-clear.
 func reportCheck(out io.Writer, r checkResult) (failures, warnings int) {
-	line := fmt.Sprintf("  %s %s", coloredCheckIcon(out, r.status), r.label)
+	line := fmt.Sprintf("  %s %s", coloredCheckIcon(out, r.status), output.Line(r.label))
 	if r.detail != "" {
-		line += " — " + r.detail
+		line += " — " + output.Line(r.detail)
 	}
 	if r.fix != "" {
-		line += " → " + r.fix
+		line += " → " + output.Line(r.fix)
 	}
 	_, _ = fmt.Fprintln(out, line)
 	switch r.status {
@@ -293,8 +294,7 @@ func doctorFileChecks(storeDir, key, root, relPath string, linkMode link.LinkMod
 		})
 	}
 
-	excludePath := filepath.Join(root, ".git", "info", "exclude")
-	if present, err := exclude.HasEntry(excludePath, relPath); err != nil || !present {
+	if present, err := hasExcludeEntry(root, relPath); err != nil || !present {
 		detail := "no .git/info/exclude entry (file would show in git status)"
 		if err != nil {
 			detail = "could not read .git/info/exclude"
@@ -311,6 +311,18 @@ func doctorFileChecks(storeDir, key, root, relPath string, linkMode link.LinkMod
 		return []checkResult{{status: checkOK, label: relPath, detail: "symlink + exclude ok"}}
 	}
 	return problems
+}
+
+func hasExcludeEntry(root, relPath string) (bool, error) {
+	excludePath, err := project.ExcludePath(root)
+	if err != nil {
+		return false, fmt.Errorf("checking %s: %w", relPath, err)
+	}
+	present, err := exclude.HasEntry(excludePath, relPath)
+	if err != nil {
+		return false, fmt.Errorf("checking %s: %w", relPath, err)
+	}
+	return present, nil
 }
 
 // symlinkResolves reports whether projectDst is a symlink that resolves to the

@@ -1,12 +1,15 @@
 package cmd
 
 import (
+	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/CyberSecAuto-Labs/aimd/internal/exclude"
 	"github.com/CyberSecAuto-Labs/aimd/internal/link"
 	"github.com/CyberSecAuto-Labs/aimd/internal/registry"
 )
@@ -73,9 +76,10 @@ func TestExpandTargets_RejectsExplicitVCSTarget(t *testing.T) {
 func TestTrackFile_RollbackRestoresOriginalOnLinkFailure(t *testing.T) {
 	gitRoot := t.TempDir()
 	storeDir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(storeDir, "repos"), 0o755); err != nil {
-		t.Fatal(err)
+	if out, err := exec.Command("git", "init", storeDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
 	}
+	excludePath := filepath.Join(gitRoot, "exclude")
 
 	filePath := filepath.Join(gitRoot, "CLAUDE.md")
 	content := []byte("important local context\n")
@@ -87,9 +91,12 @@ func TestTrackFile_RollbackRestoresOriginalOnLinkFailure(t *testing.T) {
 
 	// LinkModeCopy is unimplemented (CreateLink returns ErrNotImplemented), which
 	// drives the rollback path.
-	err := trackFile(filePath, gitRoot, "key", storeDir, "m", link.LinkModeCopy, proj, false, io.Discard)
-	if err == nil {
-		t.Fatal("expected an error when CreateLink fails, got nil")
+	err := trackFile(filePath, gitRoot, "key", storeDir, excludePath, "m", link.LinkModeCopy, proj, false, io.Discard)
+	if !errors.Is(err, link.ErrNotImplemented) {
+		t.Fatalf("expected CreateLink's error, got %v", err)
+	}
+	if hidden, hasErr := exclude.HasEntry(excludePath, "CLAUDE.md"); hasErr != nil || hidden {
+		t.Errorf("exclude entry not rolled back: hidden=%v err=%v", hidden, hasErr)
 	}
 
 	// The original must have been restored.

@@ -8,6 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/CyberSecAuto-Labs/aimd/internal/output"
 	"github.com/CyberSecAuto-Labs/aimd/internal/project"
 	"github.com/CyberSecAuto-Labs/aimd/internal/registry"
 	"github.com/CyberSecAuto-Labs/aimd/internal/store"
@@ -120,22 +121,22 @@ func printLogEntry(out io.Writer, e store.LogEntry, all bool, reg *registry.Regi
 
 	files := "—"
 	if len(e.Files) > 0 {
-		files = strings.Join(e.Files, ", ")
+		files = output.Line(strings.Join(e.Files, ", "))
 	} else if e.Legacy {
 		files = "(files not recorded)"
 	}
 
-	machine := e.Machine
+	machine := output.Line(e.Machine)
 	if machine == "" {
 		machine = "?"
 	}
 
 	if all {
 		_, _ = fmt.Fprintf(out, "  %-10s %-9s %-18s %s  (%s)\n",
-			when, logVerbLabel(e.Verb), projectLabel(e, reg), files, machine)
+			when, output.Line(logVerbLabel(e.Verb)), output.Line(projectLabel(e, reg)), files, machine)
 	} else {
 		_, _ = fmt.Fprintf(out, "  %-10s %-9s %s  (%s)\n",
-			when, logVerbLabel(e.Verb), files, machine)
+			when, output.Line(logVerbLabel(e.Verb)), files, machine)
 	}
 }
 

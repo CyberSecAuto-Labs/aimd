@@ -59,8 +59,11 @@ func SetBuildInfo(version, commit, date string) {
 
 // Execute runs the root command and exits on error.
 func Execute() {
+	stderr := output.NewSafeWriter(os.Stderr)
+	rootCmd.SetOut(output.NewSafeWriter(os.Stdout))
+	rootCmd.SetErr(stderr)
 	if err := rootCmd.Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		_, _ = fmt.Fprintln(stderr, err)
 		os.Exit(1)
 	}
 }
