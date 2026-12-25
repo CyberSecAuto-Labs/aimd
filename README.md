@@ -48,7 +48,8 @@ brew install CyberSecAuto-Labs/tap/aimd
 **Linux packages (Debian/Ubuntu `.deb`, Fedora/RHEL `.rpm`):**
 
 Run the install script — it detects your architecture and package manager, downloads the
-matching `.deb`/`.rpm` from the latest release, and installs it:
+matching `.deb`/`.rpm` from the latest release, checks it against the release's
+`checksums.txt`, and installs it:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/CyberSecAuto-Labs/aimd/main/scripts/install.sh | sh
@@ -57,6 +58,14 @@ curl -fsSL https://raw.githubusercontent.com/CyberSecAuto-Labs/aimd/main/scripts
 The packages install the `aimd` binary plus bash, zsh, and fish completions. Prebuilt
 `tar.gz` archives, a `checksums.txt`, and per-archive CycloneDX SBOMs are also attached to
 every release.
+
+Releases after `v0.1.0-alpha.10` also carry signed build provenance. A checksum only shows
+that a download is intact; provenance shows that this repository's release workflow built
+it. To check a downloaded file with the [GitHub CLI](https://cli.github.com):
+
+```bash
+gh attestation verify <file> --repo CyberSecAuto-Labs/aimd
+```
 
 > **macOS note:** the binary is not yet signed/notarized with an Apple Developer ID, so
 > Gatekeeper may block it with an "Apple could not verify 'aimd' is free of malware"
