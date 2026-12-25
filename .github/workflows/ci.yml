@@ -56,6 +56,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         go: [stable, oldstable]
+        exclude:
+          # Linux covers the older Go release; macOS runners are scarce.
+          - os: macos-latest
+            go: oldstable
     needs: build
     steps:
       - uses: actions/checkout@v7
