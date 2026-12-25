@@ -23,18 +23,17 @@ linters:
       max-complexity: 20
     gosec:
       excludes:
-        # aimd shells out to git as its core design; subprocess args are controlled.
-        - G204
-        # Path variables are validated by callers; taint analysis produces false positives.
-        - G703
-        # Dotfiles and config files intentionally use 0644/0755 for shell compatibility.
-        - G301
-        - G302
-        - G306
-        # G304 (file inclusion via variable) — paths are application-controlled.
+        # G304 flags every read of a path held in a variable, which is most of what
+        # aimd does. Writes stay covered by G703, which follows untrusted input.
         - G304
-        # G104 already caught by errcheck; duplicate in test helpers with //nolint:errcheck.
+        # G104 is already covered by errcheck.
         - G104
+  exclusions:
+    rules:
+      # Tests build throwaway repositories in temporary folders.
+      - path: _test\.go
+        linters:
+          - gosec
 
 formatters:
   enable:

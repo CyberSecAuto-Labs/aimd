@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"unicode"
 )
 
 // ErrNotFound is returned by Load when the registry file does not exist.
@@ -15,6 +17,10 @@ var ErrNotFound = errors.New("registry file not found")
 // is newer than this build understands. Re-saving it as the older schema would
 // silently drop the newer fields, so Load refuses rather than risk that.
 var ErrUnsupportedVersion = errors.New("unsupported registry version")
+
+// ErrInvalidKey is returned by Load when a project key could name a path outside
+// that project's own folder in the store. aimd never creates such a key.
+var ErrInvalidKey = errors.New("registry contains an unsafe project key")
 
 // Exists reports whether the registry file at path is present.
 func Exists(path string) (bool, error) {
@@ -46,6 +52,21 @@ func Load(path string) (*Registry, error) {
 	}
 	if r.Version > SchemaVersion {
 		return nil, fmt.Errorf("%w: %d (this build supports up to %d)", ErrUnsupportedVersion, r.Version, SchemaVersion)
+	}
+	for key, proj := range r.Projects {
+		if key == "" || key == "." || key == ".." || strings.ContainsAny(key, "/\x00") {
+			return nil, fmt.Errorf("%w: %q", ErrInvalidKey, key)
+		}
+		if proj != nil {
+			// The name is only a label, but it can come from another machine: a line
+			// break in it could fake a line of aimd's output.
+			proj.DisplayName = strings.Map(func(c rune) rune {
+				if unicode.IsControl(c) {
+					return '?'
+				}
+				return c
+			}, proj.DisplayName)
+		}
 	}
 	return &r, nil
 }

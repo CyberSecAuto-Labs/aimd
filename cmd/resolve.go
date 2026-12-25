@@ -156,6 +156,9 @@ func resolveTarget(storeDir, fileArg string) (relPath, absPath string, err error
 	if pathEscapesRoot(relPath) {
 		return "", "", fmt.Errorf("refusing to resolve %q: path escapes the store directory", fileArg)
 	}
+	if err := checkTrackedPath(relPath); err != nil {
+		return "", "", fmt.Errorf("refusing to resolve: %w", err)
+	}
 	return relPath, filepath.Join(storeDir, relPath), nil
 }
 

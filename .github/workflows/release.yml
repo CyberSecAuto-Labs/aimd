@@ -4,62 +4,162 @@ on:
   push:
     tags: ["v*"]
 
+# Each job asks for what it needs. Only the last one can publish.
 permissions:
-  contents: write          # create the GitHub Release and upload assets
-  security-events: write   # upload grype SARIF to the Security tab
+  contents: read
 
 jobs:
-  release:
-    name: release
+  # A tag can point at any commit, so check that this one was merged and tested.
+  gate:
+    name: gate
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0   # GoReleaser needs full history for the changelog
+          fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-go@v7
+      - name: Require a commit on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_SHA is not on main"
+            exit 1
+          fi
+
+      # The tag is often pushed right after the merge, so wait for runs that are
+      # still in progress.
+      - name: Require passing ci and security runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for workflow in ci.yml security.yml; do
+            for _ in $(seq 1 40); do
+              result=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow" \
+                --commit "$GITHUB_SHA" --branch main --event push --limit 1 \
+                --json status,conclusion --jq '.[0] | "\(.status) \(.conclusion)"')
+              case "$result" in
+                "completed "*) break ;;
+              esac
+              sleep 30
+            done
+            echo "$workflow: ${result:-no run found}"
+            if [ "$result" != "completed success" ]; then
+              echo "::error::$workflow has not passed on main for $GITHUB_SHA"
+              exit 1
+            fi
+          done
+
+  # Scan both the declared dependencies and the packages as built, and block the
+  # release on HIGH/CRITICAL findings.
+  scan:
+    name: scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write   # upload grype SARIF to the Security tab
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "stable"
-          cache: true
+          cache: false
 
-      # Pre-publish security gate: build an SBOM of the module graph, scan it
-      # with grype, and block the release on HIGH/CRITICAL findings. All four
-      # targets share one CGO_ENABLED=0 module graph, so a single scan suffices.
       - name: Generate SBOM for scanning
-        uses: anchore/sbom-action@v0
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
         with:
           format: cyclonedx-json
-          # Write outside the repo so GoReleaser's `release --clean` does not
-          # see a dirty working tree.
           output-file: ${{ runner.temp }}/aimd.cdx.json
+          upload-release-assets: false
 
-      - name: Scan SBOM with grype
-        id: scan
-        uses: anchore/scan-action@v7
+      - name: Scan dependencies with grype
+        id: scan-deps
+        uses: anchore/scan-action@e1165082ffb1fe366ebaf02d8526e7c4989ea9d2 # v7.4.0
         with:
           sbom: ${{ runner.temp }}/aimd.cdx.json
           fail-build: true
           severity-cutoff: high
           output-format: sarif
+          output-file: ${{ runner.temp }}/deps.sarif
 
-      - name: Upload grype SARIF to Security tab
-        if: always()   # surface findings even when the gate fails the build
-        uses: github/codeql-action/upload-sarif@v4.37.4
+      - name: Build the packages without publishing
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
-          sarif_file: ${{ steps.scan.outputs.sarif }}
+          version: "~> v2"
+          args: release --snapshot --clean --skip=sbom
+        env:
+          HOMEBREW_TAP_TOKEN: unused
+
+      - name: Scan packages with grype
+        id: scan-packages
+        uses: anchore/scan-action@e1165082ffb1fe366ebaf02d8526e7c4989ea9d2 # v7.4.0
+        with:
+          path: dist
+          fail-build: true
+          severity-cutoff: high
+          output-format: sarif
+          output-file: ${{ runner.temp }}/packages.sarif
+
+      - name: Upload dependency findings to Security tab
+        if: always() && steps.scan-deps.outputs.sarif != ''
+        uses: github/codeql-action/upload-sarif@f205ea1c3313d32999d8d6a48b4f6530d4437b38 # v4.37.4
+        with:
+          sarif_file: ${{ steps.scan-deps.outputs.sarif }}
           category: grype
+
+      - name: Upload package findings to Security tab
+        if: always() && steps.scan-packages.outputs.sarif != ''
+        uses: github/codeql-action/upload-sarif@f205ea1c3313d32999d8d6a48b4f6530d4437b38 # v4.37.4
+        with:
+          sarif_file: ${{ steps.scan-packages.outputs.sarif }}
+          category: grype-packages
+
+  release:
+    name: release
+    runs-on: ubuntu-latest
+    needs: [gate, scan]
+    permissions:
+      contents: write       # create the GitHub Release and upload assets
+      id-token: write       # sign the build provenance
+      attestations: write   # store the build provenance
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0   # GoReleaser needs full history for the changelog
+          persist-credentials: false
+
+      # No cache: another workflow run could have written to it.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "stable"
+          cache: false
 
       # syft must be on PATH for GoReleaser's per-target `sboms` step.
       - name: Install syft
-        uses: anchore/sbom-action/download-syft@v0
+        uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
 
-      # Only reached when the grype gate above passes.
       - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v7
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           version: "~> v2"
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+      # Lets anyone confirm with `gh attestation verify` that a file was built here.
+      - name: Sign build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
+            dist/checksums.txt

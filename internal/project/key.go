@@ -63,16 +63,10 @@ func DeriveKey(remoteURL string) (string, error) {
 // (before the first '/'). An '@' that occurs in the path is left untouched so
 // it cannot truncate the host.
 func stripUserinfo(s string) string {
-	at := strings.Index(s, "@")
-	if at == -1 {
-		return s
-	}
-	slash := strings.Index(s, "/")
-	if slash != -1 && at > slash {
-		// The '@' is in the path, not the authority — leave it alone.
-		return s
-	}
-	return s[at+1:]
+	authority, _, _ := strings.Cut(s, "/")
+	// The last '@' ends the user info: a password may contain others, and cutting
+	// at the first would leave part of it in the key.
+	return s[strings.LastIndex(authority, "@")+1:]
 }
 
 // handlePortAndScpSeparator handles the first ':' in the authority. If the

@@ -1,6 +1,12 @@
-<!-- macOS background service template for aimd watch. Install: cp docs/launchd.plist ~/Library/LaunchAgents/com.aimd.plist && launchctl load ~/Library/LaunchAgents/com.aimd.plist -->
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS background service template for aimd watch. launchd does not expand ~ or
+  $HOME, so the install command fills in your home folder:
+
+    sed "s|__HOME__|$HOME|g" docs/launchd.plist > ~/Library/LaunchAgents/com.aimd.plist
+    launchctl load ~/Library/LaunchAgents/com.aimd.plist
+-->
 <plist version="1.0">
 <dict>
     <key>Label</key>
@@ -18,10 +24,11 @@
     <key>KeepAlive</key>
     <true/>
 
+    <!-- Logs name private files, so they stay out of the shared /tmp. -->
     <key>StandardOutPath</key>
-    <string>/tmp/aimd.out.log</string>
+    <string>__HOME__/Library/Logs/aimd.out.log</string>
 
     <key>StandardErrorPath</key>
-    <string>/tmp/aimd.err.log</string>
+    <string>__HOME__/Library/Logs/aimd.err.log</string>
 </dict>
 </plist>

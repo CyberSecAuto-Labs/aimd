@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/CyberSecAuto-Labs/aimd/internal/gitcmd"
 )
 
 const (
@@ -123,7 +125,7 @@ func readExclude(path string) (string, os.FileMode, error) {
 // crash or ENOSPC mid-write cannot truncate the file and un-hide every tracked
 // entry at once. Mirrors registry.Save / writeProjectMetadata.
 func writeExclude(path, content string, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil { //nolint:gosec // matches git's own mode for .git/info
 		return fmt.Errorf("creating exclude directory: %w", err)
 	}
 	tmp := path + ".tmp"
@@ -137,21 +139,66 @@ func writeExclude(path, content string, mode os.FileMode) error {
 	return nil
 }
 
+// special lists the characters that carry meaning in a gitignore pattern.
+const special = `\*?[`
+
+// pattern returns the ignore pattern that matches exactly relPath: anchored to the
+// repository root, with special characters escaped. A line break cannot be
+// expressed in an exclude file, so such a path is an error.
+func pattern(relPath string) (string, error) {
+	if strings.ContainsAny(relPath, "\r\n") {
+		return "", fmt.Errorf("%q cannot be hidden from git: its name contains a line break", relPath)
+	}
+	p := filepath.ToSlash(relPath)
+	var sb strings.Builder
+	sb.WriteByte('/')
+	// Git drops trailing spaces unless they are escaped.
+	trailing := len(strings.TrimRight(p, " "))
+	for i, r := range p {
+		if strings.ContainsRune(special, r) || i >= trailing {
+			sb.WriteByte('\\')
+		}
+		sb.WriteRune(r)
+	}
+	return sb.String(), nil
+}
+
+// matches returns a predicate for the entries that belong to relPath: its pattern,
+// or the bare path that earlier versions wrote.
+func matches(relPath, pat string) func(string) bool {
+	return func(e string) bool { return e == pat || e == relPath }
+}
+
 // AppendEntry adds entry to aimd's managed block in the .git/info/exclude file
 // at excludePath, creating the block (and the file, including missing parent
 // directories) lazily on first use. It is idempotent: if entry is already in
 // the block, nothing is written. User-authored lines outside the block are
-// preserved untouched.
+// preserved untouched. entry is a path relative to the repository root, not a
+// pattern.
+//
+// A bare path written by an earlier version is kept while it still works: it also
+// hides files of the same name in subfolders, and un-hiding those during an
+// upgrade could expose them. It is replaced only if git misreads it.
 func AppendEntry(excludePath, entry string) error {
 	data, mode, err := readExclude(excludePath)
 	if err != nil {
 		return err
 	}
 	p := parse(data)
-	if slices.Contains(p.entries, entry) {
+	pat, err := pattern(entry)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(p.entries, pat) {
 		return nil
 	}
-	p.entries = append(p.entries, entry)
+	if slices.Contains(p.entries, entry) {
+		if pat == "/"+entry {
+			return nil
+		}
+		p.entries = slices.DeleteFunc(p.entries, func(e string) bool { return e == entry })
+	}
+	p.entries = append(p.entries, pat)
 	return writeExclude(excludePath, render(p.before, p.entries, p.after), mode)
 }
 
@@ -163,7 +210,14 @@ func HasEntry(excludePath, entry string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return slices.Contains(parse(data).entries, entry), nil
+	pat, err := pattern(entry)
+	if err != nil {
+		return false, err
+	}
+	// A bare path from an earlier version counts only if git reads it literally.
+	return slices.ContainsFunc(parse(data).entries, func(e string) bool {
+		return e == pat || (e == entry && pat == "/"+entry)
+	}), nil
 }
 
 // RemoveEntry removes entry from aimd's managed block in excludePath. When the
@@ -183,16 +237,13 @@ func RemoveEntry(excludePath, entry string) error {
 		return nil
 	}
 
-	kept := p.entries[:0]
-	removed := false
-	for _, e := range p.entries {
-		if e == entry {
-			removed = true
-			continue
-		}
-		kept = append(kept, e)
+	pat, err := pattern(entry)
+	if err != nil {
+		return err
 	}
-	if !removed {
+	before := len(p.entries)
+	kept := slices.DeleteFunc(p.entries, matches(entry, pat))
+	if len(kept) == before {
 		return nil
 	}
 	return writeExclude(excludePath, render(p.before, kept, p.after), mode)
@@ -210,7 +261,7 @@ func RemoveEntry(excludePath, entry string) error {
 func CheckIgnore(gitRoot, relPath string) (ignored bool, source, pattern string, err error) {
 	// -v prints the matching source:line:pattern; --no-index ignores whether the
 	// path happens to be tracked, so we get a verdict purely from ignore rules.
-	out, runErr := exec.Command("git", "-C", gitRoot, "check-ignore", "-v", "--no-index", relPath).Output()
+	out, runErr := gitcmd.Command("-C", gitRoot, "check-ignore", "-v", "--no-index", "--", relPath).Output()
 	if runErr != nil {
 		var exitErr *exec.ExitError
 		// Exit status 1 means "no match" — the path is not ignored.

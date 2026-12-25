@@ -19,6 +19,9 @@ const readLockTimeout = 2 * time.Second
 // store at once. A store already locked by another process surfaces as a clear
 // "store is busy" error instead of a corrupted git operation.
 func lockStoreExclusive(storeDir string) (release func(), err error) {
+	if err := tightenPrivateDirs(storeDir); err != nil {
+		return nil, err
+	}
 	h, lerr := lock.Acquire(storeDir, lock.Exclusive)
 	if lerr != nil {
 		return nil, fmt.Errorf("locking store: %w", lerr)

@@ -14,6 +14,8 @@ import (
 	"github.com/CyberSecAuto-Labs/aimd/internal/link"
 	"github.com/CyberSecAuto-Labs/aimd/internal/lock"
 	"github.com/CyberSecAuto-Labs/aimd/internal/output"
+	"github.com/CyberSecAuto-Labs/aimd/internal/project"
+	"github.com/CyberSecAuto-Labs/aimd/internal/redact"
 	"github.com/CyberSecAuto-Labs/aimd/internal/registry"
 	"github.com/CyberSecAuto-Labs/aimd/internal/store"
 )
@@ -47,6 +49,13 @@ machine's files it removes every project everywhere and replaces the remote's
 history with a single empty commit (force-push). Every other machine then sees
 an empty store on its next sync and must run its own aimd reset to clean up.
 --remote requires typing the remote URL to confirm (--yes does not bypass it).
+
+Afterwards your private files are ordinary files that git can see: check git
+status before running "git add ." in those projects.
+
+reset only replaces links that aimd created. If a tracked path now holds a
+regular file that differs from the store copy, reset keeps your file, tells you
+how to choose a version, and exits with an error.
 
 reset prints what it will do and requires --yes to skip the confirmation prompt.`,
 	Args: cobra.NoArgs,
@@ -104,6 +113,8 @@ func RunReset(storeDir, machineName string, yes, dryRun, remote bool, in io.Read
 		if err != nil {
 			return fmt.Errorf("--remote: %w", err)
 		}
+		// This copy is only shown and typed back, never used to connect.
+		remoteURL = redact.URL(remoteURL)
 	}
 
 	targets, skipped := planReset(reg, machineName)
@@ -266,9 +277,11 @@ func runLocalTeardown(
 	out io.Writer,
 ) error {
 	var firstErr error
-	var done int
+	var done, restored int
 	for _, t := range targets {
-		if perr := resetProject(storeDir, registryPath, machineName, reg, t, linkMode, out); perr != nil {
+		n, perr := resetProject(storeDir, registryPath, machineName, reg, t, linkMode, out)
+		restored += n
+		if perr != nil {
 			if firstErr == nil {
 				firstErr = perr
 			}
@@ -278,6 +291,9 @@ func runLocalTeardown(
 	}
 	if len(targets) > 0 {
 		_, _ = fmt.Fprintf(out, "✓ Reset %d of %d project(s); tracked files restored to your working trees.\n", done, len(targets))
+	}
+	if restored > 0 {
+		_, _ = fmt.Fprintf(out, "⚠ These private files are no longer hidden from git. Check `git status` before running `git add .` in those projects.\n")
 	}
 	return firstErr
 }
@@ -339,15 +355,22 @@ func planReset(reg *registry.Registry, machineName string) (targets []resetTarge
 // files that did restore: otherwise a retry would try to restore an
 // already-restored file from a missing overlay, and a later project's
 // registry. Save (the *Registry is shared) would persist these mutations
-// inconsistently anyway.
+// inconsistently anyway. It returns how many files it restored.
 func resetProject(
 	storeDir, registryPath, machineName string,
 	reg *registry.Registry,
 	t resetTarget,
 	linkMode link.LinkMode,
 	out io.Writer,
-) error {
-	excludePath := filepath.Join(t.localPath, ".git", "info", "exclude")
+) (int, error) {
+	if err := project.VerifyCheckout(t.localPath, t.key); err != nil {
+		_, _ = fmt.Fprintf(out, "⚠ %s: skipped — %v. If you moved it, run `aimd restore` from its new location; if you deleted it, run `aimd remove --force %s`.\n", t.name, err, t.key)
+		return 0, fmt.Errorf("resetting %s: %w", t.name, err)
+	}
+	excludePath, err := project.ExcludePath(t.localPath)
+	if err != nil {
+		return 0, fmt.Errorf("resetting %s: %w", t.name, err)
+	}
 
 	// Iterate a copy: restoreTrackedFile mutates proj.Tracked as it removes entries.
 	tracked := make([]registry.TrackedFile, len(t.proj.Tracked))
@@ -356,9 +379,7 @@ func resetProject(
 	var firstErr error
 	var restored []string
 	for _, tf := range tracked {
-		abs := filepath.Join(t.localPath, tf.Path)
-		overlayPath := filepath.Join(storeDir, "repos", t.key, tf.Path)
-		if rerr := restoreTrackedFile(abs, t.localPath, overlayPath, excludePath, tf.Path, linkMode, t.proj, out); rerr != nil {
+		if rerr := resetFile(storeDir, excludePath, t, tf.Path, linkMode, out); rerr != nil {
 			_, _ = fmt.Fprintf(out, "error restoring %s in %s: %v\n", tf.Path, t.name, rerr)
 			if firstErr == nil {
 				firstErr = rerr
@@ -374,26 +395,39 @@ func resetProject(
 		// files that still need attention.
 		if len(restored) > 0 {
 			if serr := registry.Save(registryPath, reg); serr != nil {
-				return errors.Join(firstErr, fmt.Errorf("saving registry after %s: %w", t.name, serr))
+				return len(restored), errors.Join(firstErr, fmt.Errorf("saving registry after %s: %w", t.name, serr))
 			}
 			if serr := store.Commit(storeDir, t.key, t.localPath, "reset", machineName, restored); serr != nil && !isNothingToCommit(serr) {
-				return errors.Join(firstErr, fmt.Errorf("committing restored files for %s: %w", t.name, serr))
+				return len(restored), errors.Join(firstErr, fmt.Errorf("committing restored files for %s: %w", t.name, serr))
 			}
 		}
 		_, _ = fmt.Fprintf(out, "⚠ %s: restored %d of %d file(s); the rest failed — fix them and re-run `aimd reset`\n",
 			t.name, len(restored), len(tracked))
-		return firstErr
+		return len(restored), firstErr
 	}
 
 	// All files restored — forget the project locally (no push).
 	delete(reg.Projects, t.key)
 	if serr := registry.Save(registryPath, reg); serr != nil {
-		return fmt.Errorf("saving registry after %s: %w", t.name, serr)
+		return len(restored), fmt.Errorf("saving registry after %s: %w", t.name, serr)
 	}
 	if serr := store.RemoveProject(storeDir, t.key, t.name, machineName); serr != nil {
-		return fmt.Errorf("forgetting %s from store: %w", t.name, serr)
+		return len(restored), fmt.Errorf("forgetting %s from store: %w", t.name, serr)
 	}
-	return nil
+	return len(restored), nil
+}
+
+// resetFile checks one registry entry and restores it to a real file.
+func resetFile(storeDir, excludePath string, t resetTarget, relPath string, linkMode link.LinkMode, out io.Writer) error {
+	if err := checkTrackedPath(relPath); err != nil {
+		return err
+	}
+	if _, err := store.CheckOverlay(storeDir, t.key, relPath); err != nil {
+		return fmt.Errorf("checking the store: %w", err)
+	}
+	abs := filepath.Join(t.localPath, relPath)
+	overlayPath := filepath.Join(storeDir, "repos", t.key, relPath)
+	return restoreTrackedFile(abs, t.localPath, overlayPath, excludePath, relPath, linkMode, t.proj, out)
 }
 
 func init() {

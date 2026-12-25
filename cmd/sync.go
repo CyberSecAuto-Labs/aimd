@@ -156,6 +156,17 @@ func syncProject(
 		projEntry = reloaded
 	}
 
+	// Refuse links in the store before committing or reporting success: the project
+	// reads its files through these paths.
+	for _, rel := range trackedFilePaths(projEntry) {
+		if perr := checkTrackedPath(rel); perr != nil {
+			return perr
+		}
+		if _, cerr := store.CheckOverlay(storeDir, projectKey, rel); cerr != nil {
+			return fmt.Errorf("checking the store: %w", cerr)
+		}
+	}
+
 	// Step 2: A dirty overlay must always be committed and pushed, regardless of
 	// how the local commit graph compares to origin. Local edits to a tracked
 	// file leave the overlay worktree dirty while HEAD still equals origin/main

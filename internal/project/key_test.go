@@ -108,6 +108,11 @@ func TestDeriveKey_StableAcrossFormats(t *testing.T) {
 			want:      "host~org~re@po",
 		},
 		{
+			name:      "password containing an at-sign stays out of the key",
+			remoteURL: "https://user:p@ss@host/org/repo.git",
+			want:      "host~org~repo",
+		},
+		{
 			name:      "ssh url with non-numeric segment after colon keeps scp-style conversion",
 			remoteURL: "ssh://git@host:org/repo.git",
 			want:      "host~org~repo",

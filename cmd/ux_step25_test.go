@@ -77,12 +77,15 @@ func makeRestoreAllFixture(t *testing.T) (storeDir, appA, appB string) {
 			t.Fatal(err)
 		}
 	}
+	// Real remotes: restore --all only touches a checkout whose key matches.
 	makeProjectRepo(t, appA)
+	mustGit(t, appA, "remote", "add", "origin", "git@github.com:test/appA.git")
 	makeProjectRepo(t, appB)
+	mustGit(t, appB, "remote", "add", "origin", "git@github.com:test/appB.git")
 	makeStatusStore(t, storeDir, []statusProject{
-		{key: "github.com~test~appA", display: "appA", root: appA,
+		{key: "github.com~test~appa", display: "appA", root: appA,
 			tracked: []string{"CLAUDE.md"}, machines: map[string]string{"this-machine": appA}},
-		{key: "github.com~test~appB", display: "appB", root: appB,
+		{key: "github.com~test~appb", display: "appB", root: appB,
 			tracked: []string{"AGENTS.md"}, machines: map[string]string{"this-machine": appB}},
 	})
 	return storeDir, appA, appB

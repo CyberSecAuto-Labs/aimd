@@ -5,6 +5,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/CyberSecAuto-Labs/aimd/internal/redact"
 	"github.com/CyberSecAuto-Labs/aimd/internal/registry"
 	"github.com/CyberSecAuto-Labs/aimd/internal/store"
 )
@@ -21,6 +22,12 @@ func persistChange(
 	reg *registry.Registry, projEntry *registry.Project, registryPath string,
 	files []string, out io.Writer,
 ) error {
+	// Earlier versions stored the project's remote URL with its credentials.
+	if clean := redact.URL(projEntry.RemoteURL); clean != projEntry.RemoteURL {
+		projEntry.RemoteURL = clean
+		_, _ = fmt.Fprintf(out, "⚠ Removed credentials from this project's remote URL in the store. They remain in the store's git history: rotate that token or password.\n")
+	}
+
 	registry.UpsertMachine(projEntry, machineName, &registry.Machine{
 		LocalPath: projectRoot,
 		LastSeen:  time.Now().UTC(),

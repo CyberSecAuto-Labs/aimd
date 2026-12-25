@@ -1,7 +1,8 @@
 #!/usr/bin/env sh
 # Install the latest aimd Linux package (.deb or .rpm).
 # Detects architecture and package manager, downloads the matching release
-# asset, and installs it. Override the version with: VERSION=0.1.0 sh install.sh
+# asset, checks it against the release's checksums, and installs it.
+# Override the version with: VERSION=0.1.0 sh install.sh
 set -eu
 
 REPO="CyberSecAuto-Labs/aimd"
@@ -27,25 +28,58 @@ else
 	exit 1
 fi
 
-version="${VERSION:-}"
-if [ -z "$version" ]; then
-	version=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" |
-		grep '"tag_name"' | head -n1 | cut -d'"' -f4)
-fi
-version="${version#v}"
-if [ -z "$version" ]; then
-	echo "could not determine the latest version (set VERSION to override)" >&2
+if command -v sha256sum >/dev/null 2>&1; then
+	sha_cmd="sha256sum"
+elif command -v shasum >/dev/null 2>&1; then
+	sha_cmd="shasum -a 256"
+else
+	echo "cannot verify the download (need sha256sum or shasum)" >&2
 	exit 1
 fi
 
+# Print the first release tag in a GitHub API response, or nothing.
+first_tag() {
+	curl -fsL "https://api.github.com/repos/${REPO}/$1" |
+		grep '"tag_name"' | head -n1 | cut -d'"' -f4
+}
+
+version="${VERSION:-}"
+if [ -z "$version" ]; then
+	# releases/latest ignores pre-releases, so fall back to the newest of any kind.
+	version=$(first_tag "releases/latest")
+	[ -n "$version" ] || version=$(first_tag "releases?per_page=1")
+fi
+version="${version#v}"
+case "$version" in
+	"")
+		echo "could not determine the latest version (set VERSION to override)" >&2
+		exit 1
+		;;
+	*[!0-9A-Za-z.+-]*)
+		echo "invalid version: $version" >&2
+		exit 1
+		;;
+esac
+
 file="aimd_${version}_linux_${arch}.${fmt}"
-url="https://github.com/${REPO}/releases/download/v${version}/${file}"
+base_url="https://github.com/${REPO}/releases/download/v${version}"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 echo "Downloading ${file}..."
-curl -fSL -o "${tmp}/${file}" "$url"
+curl -fSL -o "${tmp}/${file}" "${base_url}/${file}"
+curl -fsSL -o "${tmp}/checksums.txt" "${base_url}/checksums.txt"
+
+echo "Verifying checksum..."
+expected=$(awk -v f="$file" '$2 == f { print $1 }' "${tmp}/checksums.txt")
+actual=$($sha_cmd "${tmp}/${file}" | cut -d' ' -f1)
+if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+	echo "checksum mismatch for ${file}, not installing it" >&2
+	echo "  expected: ${expected:-not listed in checksums.txt}" >&2
+	echo "  actual:   ${actual}" >&2
+	exit 1
+fi
 
 echo "Installing aimd ${version} (${arch}, ${fmt})..."
 if [ "$(id -u)" -eq 0 ]; then

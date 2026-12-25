@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"github.com/CyberSecAuto-Labs/aimd/internal/output"
 	"github.com/CyberSecAuto-Labs/aimd/internal/project"
 	"github.com/CyberSecAuto-Labs/aimd/internal/registry"
+	"github.com/CyberSecAuto-Labs/aimd/internal/store"
 )
 
 var (
@@ -97,6 +99,11 @@ func RunUntrack(targets []string, storeDir, machineName string, deleteMode, yes,
 		}
 	}
 
+	excludePath, err := project.ExcludePath(proj.Root)
+	if err != nil {
+		return fmt.Errorf("locating files hidden from git: %w", err)
+	}
+
 	// Step 4: Expand directory targets to the tracked symlinks beneath them
 	// (mirroring `track`'s recursion), so `aimd untrack .` cleans up a whole
 	// project in one shot. Explicitly named files pass through unchanged, so a
@@ -112,7 +119,7 @@ func RunUntrack(targets []string, storeDir, machineName string, deleteMode, yes,
 	var untrackedRelPaths []string
 	var untrackErr error
 	for _, target := range expandedTargets {
-		if err := untrackFile(target, proj.Root, proj.Key, storeDir, machineName, linkMode, projEntry, deleteMode, yes, dryRun, in, out); err != nil {
+		if err := untrackFile(target, proj.Root, proj.Key, storeDir, excludePath, linkMode, projEntry, deleteMode, yes, dryRun, in, out); err != nil {
 			untrackErr = err
 			break
 		}
@@ -240,7 +247,7 @@ func isOverlaySymlink(path, projOverlayDir string) bool {
 
 // untrackFile performs untracking of a single file.
 func untrackFile(
-	target, gitRoot, projectKey, storeDir, _ /* machineName */ string,
+	target, gitRoot, projectKey, storeDir, excludePath string,
 	linkMode link.LinkMode,
 	proj *registry.Project,
 	deleteMode, yes, dryRun bool,
@@ -288,9 +295,19 @@ func untrackFile(
 		return fmt.Errorf("%s does not point into this project's overlay (%s) — skipping for safety", relPath, projOverlayDir)
 	}
 
-	// Reject a target that escapes the project root.
-	if relPath == ".." || strings.HasPrefix(relPath, ".."+string(os.PathSeparator)) {
-		return fmt.Errorf("%s is outside the project root — skipping", target)
+	// Reject an unsafe target, and an overlay that is itself a link. Deleting only
+	// needs real parent directories: it removes a linked overlay, never what the
+	// link points at, which makes --delete the way to get rid of one.
+	if err := checkTrackedPath(relPath); err != nil {
+		return err
+	}
+	if deleteMode {
+		err = store.CheckOverlayParents(storeDir, projectKey, rel)
+	} else {
+		_, err = store.CheckOverlay(storeDir, projectKey, rel)
+	}
+	if err != nil {
+		return fmt.Errorf("checking the store: %w", err)
 	}
 
 	overlayPath := symlinkTarget
@@ -322,8 +339,6 @@ func untrackFile(
 		}
 	}
 
-	excludePath := filepath.Join(gitRoot, ".git", "info", "exclude")
-
 	if deleteMode {
 		return deleteTrackedFile(abs, overlayPath, excludePath, relPath, linkMode, proj, out)
 	}
@@ -350,6 +365,9 @@ func deleteTrackedFile(abs, overlayPath, excludePath, relPath string, linkMode l
 }
 
 // restoreTrackedFile copies the overlay back to the project directory and removes the symlink and overlay.
+// It only ever replaces aimd's own link: anything else at abs is the user's and is
+// kept. A regular file that already equals the overlay needs no copy. The caller
+// must have checked the overlay with store.CheckOverlay.
 func restoreTrackedFile(abs, gitRoot, overlayPath, excludePath, relPath string, linkMode link.LinkMode, proj *registry.Project, out io.Writer) error {
 	content, err := os.ReadFile(overlayPath)
 	if err != nil {
@@ -359,11 +377,17 @@ func restoreTrackedFile(abs, gitRoot, overlayPath, excludePath, relPath string, 
 	if err != nil {
 		return fmt.Errorf("stat overlay %s: %w", overlayPath, err)
 	}
-	if err := link.RemoveLink(abs, linkMode); err != nil {
-		return fmt.Errorf("removing symlink %s: %w", relPath, err)
+	alreadyReal, err := checkRestoreTarget(abs, overlayPath, content, overlayFi)
+	if err != nil {
+		return err
 	}
-	if err := os.WriteFile(abs, content, overlayFi.Mode().Perm()); err != nil {
-		return fmt.Errorf("restoring %s to project: %w", relPath, err)
+	if !alreadyReal {
+		if err := link.RemoveLink(abs, linkMode); err != nil {
+			return fmt.Errorf("removing symlink %s: %w", relPath, err)
+		}
+		if err := os.WriteFile(abs, content, overlayFi.Mode().Perm()); err != nil { //nolint:gosec // checkRestoreTarget vetted the path
+			return fmt.Errorf("restoring %s to project: %w", relPath, err)
+		}
 	}
 	if err := os.Remove(overlayPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("removing overlay %s: %w", overlayPath, err)
@@ -381,6 +405,43 @@ func restoreTrackedFile(abs, gitRoot, overlayPath, excludePath, relPath string, 
 		_, _ = fmt.Fprintf(out, "⚠ %s is still ignored by git (pattern %q in %s); remove that pattern to make the file visible.\n", relPath, pattern, source)
 	}
 	return nil
+}
+
+// checkRestoreTarget decides what restoring an overlay to abs may do. It returns
+// false when abs is aimd's link and may be replaced, true when abs is already a
+// regular file with the same content, and an error when abs holds anything else.
+func checkRestoreTarget(abs, overlayPath string, content []byte, overlayFi os.FileInfo) (alreadyReal bool, err error) {
+	fi, err := os.Lstat(abs)
+	if err != nil {
+		return false, fmt.Errorf("inspecting %s (run `aimd restore` if the link is missing): %w", abs, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		// Compare the files rather than the link text, which may spell the same
+		// store path differently.
+		target, statErr := os.Stat(abs)
+		if statErr != nil || !os.SameFile(target, overlayFi) {
+			return false, fmt.Errorf("%s was left alone: it links somewhere other than its copy in the store; run `aimd restore` to repair it", abs)
+		}
+		return false, nil
+	}
+	if fi.Mode().IsRegular() {
+		local, readErr := os.ReadFile(abs)
+		if readErr != nil {
+			return false, fmt.Errorf("reading %s: %w", abs, readErr)
+		}
+		if bytes.Equal(local, content) {
+			return true, nil
+		}
+		return false, fmt.Errorf("%s was left alone: it is a regular file that differs from its copy in the store. "+
+			"To keep this file, run `cp %s %s`; to use the store copy instead, run `aimd restore --force` from the project",
+			abs, shellQuote(abs), shellQuote(overlayPath))
+	}
+	return false, fmt.Errorf("%s was left alone: it is not a file aimd created", abs)
+}
+
+// shellQuote quotes s for pasting into a POSIX shell.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // confirmPrompt prints msg + " [y/N]: " to out and reads an answer from in.

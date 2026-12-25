@@ -84,6 +84,11 @@ func RunTrack(targets []string, storeDir, machineName string, dryRun bool, out i
 		}
 	}
 
+	excludePath, err := project.ExcludePath(proj.Root)
+	if err != nil {
+		return fmt.Errorf("preparing to hide files from git: %w", err)
+	}
+
 	// Step 4: Collect all files from targets.
 	filePaths, err := expandTargets(targets)
 	if err != nil {
@@ -96,7 +101,7 @@ func RunTrack(targets []string, storeDir, machineName string, dryRun bool, out i
 	var trackedRelPaths []string
 	var trackErr error
 	for _, filePath := range filePaths {
-		if err := trackFile(filePath, proj.Root, proj.Key, storeDir, machineName, linkMode, projEntry, dryRun, out); err != nil {
+		if err := trackFile(filePath, proj.Root, proj.Key, storeDir, excludePath, machineName, linkMode, projEntry, dryRun, out); err != nil {
 			trackErr = err
 			break
 		}
@@ -129,7 +134,7 @@ func RunTrack(targets []string, storeDir, machineName string, dryRun bool, out i
 
 // trackFile performs the copy-first safety sequence for a single file.
 func trackFile(
-	filePath, gitRoot, projectKey, storeDir, machineName string,
+	filePath, gitRoot, projectKey, storeDir, excludePath, machineName string,
 	linkMode link.LinkMode,
 	proj *registry.Project,
 	dryRun bool,
@@ -141,9 +146,12 @@ func trackFile(
 		return fmt.Errorf("computing relative path for %s: %w", filePath, err)
 	}
 
-	// Reject a target that escapes the project root before any file op.
-	if pathEscapesRoot(relPath) {
-		return fmt.Errorf("%s is outside the project root — skipping", filePath)
+	// Reject an unsafe target before any file op.
+	if err := checkTrackedPath(relPath); err != nil {
+		return err
+	}
+	if err := checkProjectParents(gitRoot, relPath); err != nil {
+		return err
 	}
 
 	// Validation: file must exist and not already be a symlink.
@@ -170,60 +178,44 @@ func trackFile(
 
 	// Compute overlay destination.
 	overlayPath := filepath.Join(storeDir, "repos", projectKey, relPath)
-	overlayDir := filepath.Dir(overlayPath)
 
-	// 5a: Create overlay directory.
-	if err := os.MkdirAll(overlayDir, 0o755); err != nil {
-		return fmt.Errorf("creating overlay directory: %w", err)
-	}
-
-	// 5b: Copy file bytes to overlay.
-	srcData, err := os.ReadFile(filePath)
+	// 5a–5c: Copy the file into the store and verify the copy.
+	srcData, err := copyToOverlay(filePath, storeDir, projectKey, relPath, fi)
 	if err != nil {
-		return fmt.Errorf("reading %s: %w", relPath, err)
-	}
-	if err := os.WriteFile(overlayPath, srcData, fi.Mode().Perm()); err != nil {
-		return fmt.Errorf("writing overlay %s: %w", overlayPath, err)
+		return err
 	}
 
-	// 5c: Verify overlay exists and has same byte count.
-	overlayFi, err := os.Stat(overlayPath)
-	if err != nil {
-		return fmt.Errorf("verifying overlay copy: %w", err)
-	}
-	if overlayFi.Size() != fi.Size() {
-		return fmt.Errorf("overlay size mismatch for %s: src=%d overlay=%d", relPath, fi.Size(), overlayFi.Size())
+	// 5d: Hide the path from git before touching the original, so a failure here
+	// leaves the project as it was.
+	if err := exclude.AppendEntry(excludePath, relPath); err != nil {
+		return fmt.Errorf("updating .git/info/exclude for %s: %w", relPath, err)
 	}
 
-	// 5d: Remove original file before creating symlink (os.Symlink fails if dest exists).
+	// 5e: Remove original file before creating symlink (os.Symlink fails if dest exists).
 	if err := os.Remove(filePath); err != nil {
+		_ = exclude.RemoveEntry(excludePath, relPath)
 		return fmt.Errorf("removing original %s before symlinking: %w", relPath, err)
 	}
 
-	// 5e: Create symlink at filePath → overlayPath.
+	// 5f: Create symlink at filePath → overlayPath.
 	if err := link.CreateLink(overlayPath, filePath, linkMode); err != nil {
+		_ = exclude.RemoveEntry(excludePath, relPath)
 		// Attempt to restore the original from the overlay copy. If that restore
 		// also fails the original is gone from the project (it survives only as the
 		// uncommitted overlay), so surface both errors rather than swallowing it.
-		if restoreErr := os.WriteFile(filePath, srcData, fi.Mode().Perm()); restoreErr != nil {
+		if restoreErr := os.WriteFile(filePath, srcData, fi.Mode().Perm()); restoreErr != nil { //nolint:gosec // puts the original back where it was
 			return fmt.Errorf("creating link for %s failed (%w) and restoring the original failed: %w — content remains in overlay %s", relPath, err, restoreErr, overlayPath)
 		}
 		return fmt.Errorf("creating link for %s: %w", relPath, err)
 	}
 
-	// 5f: Verify symlink resolves correctly.
+	// 5g: Verify symlink resolves correctly.
 	ok, err := link.VerifyLink(filePath, overlayPath, linkMode)
 	if err != nil {
 		return fmt.Errorf("verifying link for %s: %w", relPath, err)
 	}
 	if !ok {
 		return fmt.Errorf("link verification failed for %s", relPath)
-	}
-
-	// Step 6: Add to exclude.
-	excludePath := filepath.Join(gitRoot, ".git", "info", "exclude")
-	if err := exclude.AppendEntry(excludePath, relPath); err != nil {
-		return fmt.Errorf("updating .git/info/exclude for %s: %w", relPath, err)
 	}
 
 	// Update project tracked list.
@@ -237,10 +229,39 @@ func trackFile(
 	return nil
 }
 
+// copyToOverlay copies the file into the store, never writing through a link
+// there, verifies the copy, and returns the content so the caller can roll back.
+func copyToOverlay(filePath, storeDir, projectKey, relPath string, fi os.FileInfo) ([]byte, error) {
+	if _, err := store.CheckOverlay(storeDir, projectKey, relPath); err != nil {
+		return nil, fmt.Errorf("checking the store: %w", err)
+	}
+	overlayPath := filepath.Join(storeDir, "repos", projectKey, relPath)
+	if err := os.MkdirAll(filepath.Dir(overlayPath), 0o700); err != nil {
+		return nil, fmt.Errorf("creating overlay directory: %w", err)
+	}
+
+	srcData, err := os.ReadFile(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", relPath, err)
+	}
+	if err := os.WriteFile(overlayPath, srcData, fi.Mode().Perm()); err != nil { //nolint:gosec // CheckOverlay vetted the path
+		return nil, fmt.Errorf("writing overlay %s: %w", overlayPath, err)
+	}
+
+	overlayFi, err := os.Stat(overlayPath)
+	if err != nil {
+		return nil, fmt.Errorf("verifying overlay copy: %w", err)
+	}
+	if overlayFi.Size() != fi.Size() {
+		return nil, fmt.Errorf("overlay size mismatch for %s: src=%d overlay=%d", relPath, fi.Size(), overlayFi.Size())
+	}
+	return srcData, nil
+}
+
 // writeProjectMetadata writes metadata/<project-key>.json to the store.
 func writeProjectMetadata(storeDir, projectKey string, proj *registry.Project) error {
 	metaDir := filepath.Join(storeDir, "metadata")
-	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+	if err := os.MkdirAll(metaDir, 0o700); err != nil {
 		return fmt.Errorf("creating metadata directory: %w", err)
 	}
 
@@ -305,8 +326,10 @@ func validateLinkMode(mode link.LinkMode) (link.LinkMode, error) {
 
 // isVCSDir reports whether name is a version-control metadata directory that must
 // never be walked into when expanding a directory target.
+//
+// The comparison ignores case because macOS file systems do: .GIT is .git there.
 func isVCSDir(name string) bool {
-	switch name {
+	switch strings.ToLower(name) {
 	case ".git", ".hg", ".svn", ".bzr":
 		return true
 	default:

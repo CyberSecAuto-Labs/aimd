@@ -485,3 +485,63 @@ func TestCheckIgnore_NotIgnored(t *testing.T) {
 		t.Error("expected path NOT to be ignored with an empty exclude file")
 	}
 }
+
+// Entries written by earlier versions are bare paths.
+func TestLegacyEntries(t *testing.T) {
+	write := func(t *testing.T, entry string) string {
+		t.Helper()
+		path := excludePath(t)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		block := "# >>> aimd managed block (do not edit by hand)\n" + entry + "\n# <<< aimd managed block\n"
+		if err := os.WriteFile(path, []byte(block), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	read := func(t *testing.T, path string) string {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	t.Run("a working entry is kept and recognised", func(t *testing.T) {
+		path := write(t, "CLAUDE.md")
+		before := read(t, path)
+		if ok, err := exclude.HasEntry(path, "CLAUDE.md"); err != nil || !ok {
+			t.Errorf("HasEntry = %v, %v", ok, err)
+		}
+		if err := exclude.AppendEntry(path, "CLAUDE.md"); err != nil {
+			t.Fatal(err)
+		}
+		if got := read(t, path); got != before {
+			t.Errorf("file rewritten:\n%s", got)
+		}
+	})
+	t.Run("a misread entry is replaced", func(t *testing.T) {
+		path := write(t, "x[1].md")
+		if ok, err := exclude.HasEntry(path, "x[1].md"); err != nil || ok {
+			t.Errorf("HasEntry = %v, %v; the entry does not hide the file", ok, err)
+		}
+		if err := exclude.AppendEntry(path, "x[1].md"); err != nil {
+			t.Fatal(err)
+		}
+		got := read(t, path)
+		if !strings.Contains(got, "\n/x\\[1].md\n") || strings.Contains(got, "\nx[1].md\n") {
+			t.Errorf("unexpected block:\n%s", got)
+		}
+	})
+	t.Run("removal clears it", func(t *testing.T) {
+		path := write(t, "CLAUDE.md")
+		if err := exclude.RemoveEntry(path, "CLAUDE.md"); err != nil {
+			t.Fatal(err)
+		}
+		if got := read(t, path); got != "" {
+			t.Errorf("left behind:\n%s", got)
+		}
+	})
+}

@@ -299,6 +299,14 @@ untouched. Projects not checked out on this machine are skipped — reset them f
 the machine where they live. Per-project failures are reported but do not abort
 the rest.
 
+> **After a reset, your private files are ordinary files that git can see.** Check
+> `git status` before running `git add .` in those projects.
+
+reset only replaces links that aimd created. If a tracked path now holds a regular
+file that differs from the store copy (some editors replace a link when they save),
+reset keeps your file, tells you how to choose a version, and exits with an error.
+It also skips a recorded project path that is no longer a checkout of that project.
+
 reset prints what it will do and requires `--yes` to skip the confirmation prompt.
 
 ### Wiping the remote too

@@ -556,3 +556,33 @@ func TestSave_ConcurrentWrites_NoCorruption(t *testing.T) {
 		t.Errorf("Version after concurrent writes = %d, want 1", got.Version)
 	}
 }
+
+func TestLoad_RejectsUnsafeProjectKeys(t *testing.T) {
+	for _, key := range []string{"", ".", "..", "../../x", "/abs", "a/b"} {
+		path := filepath.Join(t.TempDir(), "registry.json")
+		reg := registry.New()
+		reg.Projects[key] = &registry.Project{}
+		if err := registry.Save(path, reg); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := registry.Load(path); !errors.Is(err, registry.ErrInvalidKey) {
+			t.Errorf("key %q: err = %v, want ErrInvalidKey", key, err)
+		}
+	}
+}
+
+func TestLoad_CleansControlCharactersFromDisplayName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.json")
+	reg := registry.New()
+	reg.Projects["k"] = &registry.Project{DisplayName: "app\n\x1b[2Jfake"}
+	if err := registry.Save(path, reg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := registry.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name := got.Projects["k"].DisplayName; name != "app??[2Jfake" {
+		t.Errorf("DisplayName = %q", name)
+	}
+}
