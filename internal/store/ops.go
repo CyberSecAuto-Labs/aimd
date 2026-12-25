@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/CyberSecAuto-Labs/aimd/internal/gitcmd"
 )
 
 // PushError is returned by Push when the git push fails.
@@ -30,15 +32,15 @@ func pendingPushMarkerPath(storeDir string) string {
 	return filepath.Join(storeDir, ".aimd", "pending-push")
 }
 
-// gitCmd builds an *exec.Cmd for git that forces an English/C locale so its
-// output is deterministic. All store git invocations route through this helper
-// so that callers (and substring classifiers like isPushHard) can rely on
-// English output regardless of the user's git locale.
-func gitCmd(args ...string) *exec.Cmd {
-	cmd := exec.Command("git", args...)
-	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C")
-	return cmd
+// GitCommand builds a git command for the store. Every store git invocation goes
+// through it: the environment cannot redirect it to another repository, its output
+// is in English, and symlinks in the store are checked out as plain text files, so
+// a link committed elsewhere never points at files on this machine.
+func GitCommand(args ...string) *exec.Cmd {
+	return gitcmd.Command(append([]string{"-c", "core.symlinks=false"}, args...)...)
 }
+
+func gitCmd(args ...string) *exec.Cmd { return GitCommand(args...) }
 
 // isPushHard returns true when the git output indicates a hard rejection
 // (non-transient) rather than a transient network failure.
@@ -231,7 +233,7 @@ func Push(storeDir string) error {
 	if err != nil {
 		// Write / update the pending-push marker.
 		timestamp := time.Now().UTC().Format(time.RFC3339) + "\n"
-		_ = os.MkdirAll(filepath.Dir(markerPath), 0o755)
+		_ = os.MkdirAll(filepath.Dir(markerPath), 0o700)
 		_ = os.WriteFile(markerPath, []byte(timestamp), 0o600)
 
 		return &PushError{
