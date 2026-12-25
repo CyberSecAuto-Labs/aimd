@@ -81,6 +81,9 @@ func enabled(w io.Writer) bool {
 // isTTY reports whether w is a terminal. Only an *os.File backed by a character
 // device qualifies; a bytes.Buffer (tests) or a pipe does not.
 func isTTY(w io.Writer) bool {
+	if u, ok := w.(interface{ Unwrap() io.Writer }); ok {
+		w = u.Unwrap()
+	}
 	f, ok := w.(*os.File)
 	if !ok {
 		return false
