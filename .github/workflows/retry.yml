@@ -1,0 +1,47 @@
+name: retry
+
+# Rerun ci on main and develop when a job never got a runner, which is common for
+# macOS. Otherwise a release would wait until someone noticed.
+on:
+  workflow_run:
+    workflows: ["ci"]
+    types: [completed]
+    branches: ["main", "develop"]
+
+permissions:
+  contents: read
+
+jobs:
+  retry:
+    name: retry
+    # One job follows a run through all its attempts, so start only on the first.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: write   # rerun ci and start the tag workflow
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rerun jobs that never got a runner
+        id: retry
+        env:
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: scripts/retry-ci.sh "$RUN_ID"
+
+      # A rerun started with the workflow token may not trigger the tag workflow, so
+      # start it here. If both happen, the second finds the commit already tagged.
+      - name: Tag and release
+        if: steps.retry.outputs.passed == 'true' && github.event.workflow_run.head_branch == 'main'
+        env:
+          COMMIT: ${{ github.event.workflow_run.head_sha }}
+        run: gh workflow run tag.yml --repo "$GITHUB_REPOSITORY" --ref main -f commit="$COMMIT"
