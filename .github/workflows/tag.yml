@@ -1,0 +1,50 @@
+name: tag
+
+# Tag and release a commit on main once ci has passed on it.
+on:
+  workflow_run:
+    workflows: ["ci"]
+    types: [completed]
+    branches: ["main"]
+
+concurrency:
+  group: tag
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    name: tag
+    # The branch filter also matches a fork's branch named main, so require a push
+    # to this repository.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # create the tag
+      actions: write    # start the release workflow
+    env:
+      GH_TOKEN: ${{ github.token }}
+      COMMIT: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Tag and release
+        run: |
+          tag=$(scripts/next-version.sh "$COMMIT")
+          if [ -z "$tag" ]; then
+            echo "Nothing to release." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$COMMIT"
+          # A tag created with the workflow token does not trigger other workflows,
+          # so start the release explicitly.
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"
+          echo "Tagged $COMMIT as $tag and started its release." >> "$GITHUB_STEP_SUMMARY"
