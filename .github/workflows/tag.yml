@@ -1,6 +1,10 @@
 name: tag
 
 # Tag and release a commit on main once ci has passed on it.
+#
+# Work is collected on develop, and each merge of develop into main becomes at most
+# one release. Use a merge commit: the version comes from the feat and fix commit
+# titles, which squashing would hide.
 on:
   workflow_run:
     workflows: ["ci"]
