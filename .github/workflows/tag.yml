@@ -10,6 +10,12 @@ on:
     workflows: ["ci"]
     types: [completed]
     branches: ["main"]
+  # Started by the retry workflow, or by hand if a release was missed.
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full SHA of a commit on main that passed ci
+        required: true
 
 concurrency:
   group: tag
@@ -23,20 +29,32 @@ jobs:
     # The branch filter also matches a fork's branch named main, so require a push
     # to this repository.
     if: >-
-      github.event.workflow_run.conclusion == 'success' &&
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_repository.full_name == github.repository
+      github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     permissions:
       contents: write   # create the tag
       actions: write    # start the release workflow
     env:
       GH_TOKEN: ${{ github.token }}
-      COMMIT: ${{ github.event.workflow_run.head_sha }}
+      COMMIT: ${{ inputs.commit || github.event.workflow_run.head_sha }}
     steps:
+      - name: Require a commit that passed ci on main
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          result=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml \
+            --commit "$COMMIT" --branch main --event push --limit 1 \
+            --json conclusion --jq '.[0].conclusion')
+          if [ "$result" != success ]; then
+            echo "::error::ci has not passed on main for $COMMIT"
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ env.COMMIT }}
           fetch-depth: 0
           persist-credentials: false
 
