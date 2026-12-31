@@ -1,0 +1,47 @@
+name: deep tests
+
+# Slow tests for changes that can touch somebody's files.
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/deep-tests.yml"
+      - "go.mod"
+      - "internal/**"
+      - "scripts/planted-bugs/**"
+      - "scripts/planted_bugs_test.go"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  planted-bugs:
+    name: planted-bugs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "stable"
+          cache: true
+      - name: Put known bugs back in and expect a test to fail for each
+        run: go test -tags planted -run TestPlantedBugs -timeout=20m -v ./scripts/
+
+  random-sequences:
+    name: random-sequences
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "stable"
+          cache: true
+      - name: Compare 200 random sequences with a simple model
+        run: go test -run TestRandomSequences -timeout=30m ./internal/engine/

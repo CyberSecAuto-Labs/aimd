@@ -83,6 +83,8 @@ jobs:
             fi
           fi
       - name: Test
+        env:
+          AIMD_SEQ_COUNT: "20" # all of them run in "deep tests"
         run: go test ./... -timeout=20m -race -coverprofile=coverage.out -shuffle=on
       - name: Upload coverage artifact
         if: matrix.os == 'ubuntu-latest' && matrix.go == 'stable'
