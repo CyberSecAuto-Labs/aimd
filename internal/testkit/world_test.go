@@ -10,6 +10,8 @@ import (
 
 	"github.com/CyberSecAuto-Labs/aimd/internal/engine"
 	"github.com/CyberSecAuto-Labs/aimd/internal/testkit"
+
+	"github.com/CyberSecAuto-Labs/aimd/internal/lock"
 )
 
 var template = testkit.Template{Build: func(w *testkit.World) {
@@ -98,5 +100,26 @@ func TestSnapshot(t *testing.T) {
 	}
 	if !strings.HasSuffix(got["link"], " d/run") || got[".git/HEAD"] != "" || !strings.HasPrefix(got["d"], "d") {
 		t.Errorf("snapshot = %q", got)
+	}
+}
+
+func TestSaveElsewhere(t *testing.T) {
+	t.Parallel()
+	w := testkit.NewWorld(t)
+	w.Git.Write("notes/a", "1")
+	w.Track(w.Git, "notes")
+	w.SaveElsewhere(w.Git, "notes/a", "2")
+	if got := testkit.BranchFiles(t, w.Remote, w.Git.Key)["notes/a"]; got != "2" {
+		t.Errorf("on the remote: %q", got)
+	}
+	w.WantSaved(w.Git, map[string]string{"notes/a": "1"})
+}
+
+func TestHoldWatch(t *testing.T) {
+	t.Parallel()
+	w := testkit.NewWorld(t)
+	testkit.HoldWatch(t, w.StoreDir())
+	if running, err := lock.WatchRunning(w.StoreDir()); err != nil || !running {
+		t.Errorf("WatchRunning = %v, %v", running, err)
 	}
 }
