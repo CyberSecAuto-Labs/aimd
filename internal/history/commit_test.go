@@ -62,6 +62,9 @@ func TestCommitUnchangedMakesNone(t *testing.T) {
 	if err != nil || made || got != id {
 		t.Errorf("Commit = %s, %v, %v; want %s, false", got, made, err, id)
 	}
+	if tip := strings.TrimSpace(testkit.Git(t, s.Dir(), "rev-parse", "refs/heads/main")); tip != string(id) {
+		t.Errorf("the branch is at %s, want %s", tip, id)
+	}
 }
 
 func TestCommitIgnoresTheOrderOfPaths(t *testing.T) {

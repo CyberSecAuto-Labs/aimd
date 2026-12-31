@@ -4,10 +4,11 @@ package testkit
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/CyberSecAuto-Labs/aimd/internal/gitcmd"
 )
 
 // Main runs a package's tests away from the developer's own git settings and
@@ -50,7 +51,7 @@ func Git(t testing.TB, dir string, args ...string) string {
 // GitIn is Git with input.
 func GitIn(t testing.TB, dir string, in []byte, args ...string) string {
 	t.Helper()
-	c := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	c := gitcmd.Command(append([]string{"-C", dir}, args...)...)
 	c.Stdin = strings.NewReader(string(in))
 	var stderr strings.Builder
 	c.Stderr = &stderr

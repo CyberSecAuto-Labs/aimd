@@ -139,7 +139,8 @@ func TestInitUnreachableIsAnError(t *testing.T) {
 
 func TestInitErrorHidesCredentials(t *testing.T) {
 	t.Parallel()
-	_, err := history.Init(filepath.Join(t.TempDir(), "store"), "https://user:s3cret@127.0.0.1:1/x.git")
+	// Git repeats the whole address when it does not know the protocol.
+	_, err := history.Init(filepath.Join(t.TempDir(), "store"), "nosuch://user:s3cret@example.invalid/x.git")
 	if err == nil || strings.Contains(err.Error(), "s3cret") {
 		t.Errorf("err = %v", err)
 	}

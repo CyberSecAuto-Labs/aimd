@@ -159,7 +159,9 @@ func TestWipe(t *testing.T) {
 	if n := strings.TrimSpace(testkit.Git(t, remote, "rev-list", "--count", "main")); n != "1" {
 		t.Errorf("remote has %s commits, want 1", n)
 	}
-	wantFiles(t, remote, key, map[string]string{})
+	if all := testkit.Git(t, remote, "ls-tree", "-r", "main"); all != "" {
+		t.Errorf("the remote still holds:\n%s", all)
+	}
 	if head(t, s) != history.CommitID(strings.TrimSpace(testkit.Git(t, remote, "rev-parse", "main"))) {
 		t.Error("the local store does not match the remote")
 	}

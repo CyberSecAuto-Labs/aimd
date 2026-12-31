@@ -49,7 +49,7 @@ func (s *Store) Log(key, path string, limit int) ([]Version, error) {
 	// Full history: by default git skips a line of history whose end result was
 	// not kept, which is exactly where the other machine's versions are.
 	out, err := s.git("--literal-pathspecs", "rev-list", "--full-history", "--no-commit-header",
-		"--format=%H%x1f%cI%x1f%(trailers:key=Aimd-Verb,valueonly,separator=%x20)%x1f%(trailers:key=Aimd-Machine,valueonly,separator=%x20)",
+		"--format=%H%x00%cI%x00%(trailers:key=Aimd-Verb,valueonly,separator=%x20)%x00%(trailers:key=Aimd-Machine,valueonly,separator=%x20)%x00",
 		string(head), "--", where)
 	if err != nil {
 		return nil, err
@@ -59,11 +59,12 @@ func (s *Store) Log(key, path string, limit int) ([]Version, error) {
 	}
 	var found []Version
 	var ids strings.Builder
-	for _, l := range strings.Split(strings.TrimSuffix(string(out), "\n"), "\n") {
-		f := strings.Split(l, "\x1f")
-		if len(f) != 4 {
-			return nil, fmt.Errorf("unexpected line in the store's history: %q", l)
-		}
+	// A zero byte cannot occur in a commit, so it separates the fields. Git adds a
+	// line break after each commit.
+	fields := strings.Split(string(out), "\x00")
+	for ; len(fields) >= 4; fields = fields[4:] {
+		f := fields[:4]
+		f[0] = strings.TrimPrefix(f[0], "\n")
 		when, err := time.Parse(time.RFC3339, f[1])
 		if err != nil {
 			return nil, fmt.Errorf("reading the store's history: %w", err)
