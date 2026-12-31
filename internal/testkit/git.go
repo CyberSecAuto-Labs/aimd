@@ -1,0 +1,95 @@
+// Package testkit helps tests build throwaway projects, stores and remotes, and
+// check results with plain git instead of aimd's own code.
+package testkit
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// Main runs a package's tests away from the developer's own git settings and
+// aimd folder. Call it from TestMain.
+func Main(m *testing.M) {
+	tmp, err := os.MkdirTemp("", "aimd-test-home-")
+	if err != nil {
+		panic(err)
+	}
+	for k, v := range map[string]string{
+		"HOME":                tmp,
+		"AIMD_HOME":           filepath.Join(tmp, "aimd"),
+		"GIT_CONFIG_GLOBAL":   os.DevNull,
+		"GIT_CONFIG_NOSYSTEM": "1",
+		// Background maintenance would still be writing while a test's folder is
+		// being deleted.
+		"GIT_CONFIG_COUNT":   "2",
+		"GIT_CONFIG_KEY_0":   "gc.auto",
+		"GIT_CONFIG_VALUE_0": "0",
+		"GIT_CONFIG_KEY_1":   "maintenance.auto",
+		"GIT_CONFIG_VALUE_1": "false",
+		"GIT_AUTHOR_NAME":    "test", "GIT_AUTHOR_EMAIL": "test@example.com",
+		"GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@example.com",
+	} {
+		if err := os.Setenv(k, v); err != nil {
+			panic(err)
+		}
+	}
+	code := m.Run()
+	_ = os.RemoveAll(tmp)
+	os.Exit(code)
+}
+
+// Git runs git in dir and returns its output exactly as printed.
+func Git(t testing.TB, dir string, args ...string) string {
+	t.Helper()
+	return GitIn(t, dir, nil, args...)
+}
+
+// GitIn is Git with input.
+func GitIn(t testing.TB, dir string, in []byte, args ...string) string {
+	t.Helper()
+	c := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	c.Stdin = strings.NewReader(string(in))
+	var stderr strings.Builder
+	c.Stderr = &stderr
+	out, err := c.Output()
+	if err != nil {
+		t.Fatalf("git %s in %s: %v\n%s", strings.Join(args, " "), dir, err, stderr.String())
+	}
+	return string(out)
+}
+
+// NewRemote returns the path of a new, empty, bare repository.
+func NewRemote(t testing.TB) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "remote.git")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	Git(t, dir, "init", "-q", "--bare", "-b", "main")
+	return dir
+}
+
+// BranchFiles returns the saved files of one project, path to content, as plain
+// git reads them from the main branch of repo.
+func BranchFiles(t testing.TB, repo, key string) map[string]string {
+	t.Helper()
+	return FilesAt(t, repo, "refs/heads/main", key)
+}
+
+// FilesAt is BranchFiles for any commit.
+func FilesAt(t testing.TB, repo, commit, key string) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	prefix := "projects/" + key + "/files/"
+	for _, line := range strings.Split(Git(t, repo, "ls-tree", "-r", "-z", commit), "\x00") {
+		meta, path, ok := strings.Cut(line, "\t")
+		if !ok || !strings.HasPrefix(path, prefix) {
+			continue
+		}
+		files[strings.TrimPrefix(path, prefix)] = Git(t, repo, "cat-file", "blob", strings.Fields(meta)[2])
+	}
+	return files
+}

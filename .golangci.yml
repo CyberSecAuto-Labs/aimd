@@ -42,6 +42,10 @@ linters:
         linters:
           - gosec
           - forbidigo
+      - path: ^internal/testkit/
+        linters:
+          - gosec
+          - forbidigo
       # The packages that may write files directly.
       - path: ^internal/(home|history|projfs|lock)/
         linters:
