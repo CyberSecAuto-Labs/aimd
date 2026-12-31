@@ -16,5 +16,5 @@ type Info struct {
 	GitDir string
 }
 
-// ErrNoRemote is returned by FetchRemoteURL when the repository has no "origin" remote.
+// ErrNoRemote means that the repository has no "origin" remote.
 var ErrNoRemote = errors.New("no remote named 'origin'")

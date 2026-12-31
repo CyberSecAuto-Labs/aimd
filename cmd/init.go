@@ -1,269 +1,196 @@
 package cmd
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
 
-	"github.com/CyberSecAuto-Labs/aimd/internal/config"
-	"github.com/CyberSecAuto-Labs/aimd/internal/output"
+	"github.com/CyberSecAuto-Labs/aimd/internal/engine"
+	"github.com/CyberSecAuto-Labs/aimd/internal/history"
+	"github.com/CyberSecAuto-Labs/aimd/internal/home"
 	"github.com/CyberSecAuto-Labs/aimd/internal/redact"
-	"github.com/CyberSecAuto-Labs/aimd/internal/registry"
-	"github.com/CyberSecAuto-Labs/aimd/internal/store"
 )
 
-var initYes bool
+func (a *app) initCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:     "init [<url>]",
+		GroupID: "setup",
+		Short:   "Set up aimd with your private repository",
+		Long: `Connect aimd to a private Git repository of your own, where your files are saved.
+Use a new, empty one, or one that aimd already uses on another machine.
 
-var initCmd = &cobra.Command{
-	Use:     "init [<store-url>]",
-	GroupID: "setup",
-	Short:   "Initialise the aimd store",
-	Long: `Clone an existing aimd store or create a new one at ~/.aimd/store/.
-
-If <store-url> is not provided, you will be prompted to enter a Git remote URL.
-
-For a new (empty) remote, aimd will initialise a local store, scaffold the
-registry, make an initial commit, and push to the remote.`,
-	Args: cobra.MaximumNArgs(1),
-	RunE: func(cmd *cobra.Command, args []string) error {
-		var storeURL string
-		if len(args) == 1 {
-			storeURL = args[0]
-		}
-		cfgPath, err := config.DefaultPath()
-		if err != nil {
-			return fmt.Errorf("determining config path: %w", err)
-		}
-		return RunInit(storeURL, storePath, machine, cfgPath, initYes, cmd.InOrStdin(), cmd.OutOrStdout())
-	},
-}
-
-// RunInit is the testable core of the init command.
-//
-// url may be empty (interactive prompt will be shown).
-// storeDir is the resolved path to ~/.aimd/store (or --store override).
-// machineName is the machine identifier.
-// cfgPath is the path to the aimd config file (typically ~/.aimd/config).
-// yes skips all confirmation prompts.
-// in/out allow injection of readers and writers in tests.
-func RunInit(url, storeDir, machineName, cfgPath string, yes bool, in io.Reader, out io.Writer) error {
-	reader := bufio.NewReader(in)
-
-	// Step 1: determine store URL.
-	if url == "" {
-		_, _ = fmt.Fprint(out, "Enter store URL (git remote): ")
-		line, err := reader.ReadString('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
-			return fmt.Errorf("reading store URL: %w", err)
-		}
-		url = strings.TrimSpace(line)
-		if url == "" {
-			return errors.New("store URL is required")
-		}
-	}
-
-	// Step 3: check if already initialised.
-	existing, loadErr := config.Load(cfgPath)
-	if loadErr != nil && !errors.Is(loadErr, config.ErrNotFound) {
-		return fmt.Errorf("loading existing config: %w", loadErr)
-	}
-	if loadErr == nil {
-		// Config exists.
-		if existing.Remote == url {
-			_, _ = fmt.Fprintf(out, "store already initialised at %s\n", storeDir)
-			return nil
-		}
-		// Different remote — ask for confirmation unless --yes.
-		if !yes {
-			_, _ = fmt.Fprintf(out, "warning: config already exists with remote %q\nOverwrite with %q? [y/N] ", redact.URL(existing.Remote), redact.URL(url))
-			line, readErr := reader.ReadString('\n')
-			if readErr != nil && !errors.Is(readErr, io.EOF) {
-				return fmt.Errorf("reading confirmation: %w", readErr)
+The name of this machine is saved too, and is shown with each version. Choose another
+one with --machine.`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			address := ""
+			if len(args) > 0 {
+				address = args[0]
+			} else {
+				a.prompt("Address of your private Git repository: ")
+				line, err := a.in.ReadString('\n')
+				if err != nil && line == "" {
+					return errors.New("no address given; run `aimd init <url>`")
+				}
+				address = strings.TrimSpace(line)
 			}
-			answer := strings.TrimSpace(strings.ToLower(line))
-			if answer != "y" && answer != "yes" {
-				_, _ = fmt.Fprintln(out, output.Colorize(out, output.Red, "Aborted."))
-				return nil
+			if address == "" {
+				return errors.New("no address given; run `aimd init <url>`")
 			}
-		}
+			return a.setUp(address)
+		},
 	}
-
-	// Step 5: clone or init the store.
-	if err := cloneOrInit(url, storeDir); err != nil {
-		return err
-	}
-
-	// The store directory now exists, so take the exclusive lock before
-	// scaffolding the registry and writing config — this serialises init
-	// against any other aimd process touching the same store. (The lock can't
-	// be taken before the clone: it would create files in the destination and
-	// make `git clone` refuse a non-empty target.)
-	release, lockErr := lockStoreExclusive(storeDir)
-	if lockErr != nil {
-		return lockErr
-	}
-	defer release()
-
-	// Step 6: scaffold if registry.json is missing.
-	registryPath := filepath.Join(storeDir, ".aimd", "registry.json")
-	if _, statErr := os.Stat(registryPath); os.IsNotExist(statErr) {
-		if scaffoldErr := scaffoldStore(storeDir, registryPath, out); scaffoldErr != nil {
-			return scaffoldErr
-		}
-	}
-
-	// Step 7: write the config file.
-	cfg := &config.Config{
-		Remote:      url,
-		MachineName: machineName,
-		LinkMode:    "symlink",
-	}
-	if err := config.Save(cfgPath, cfg); err != nil {
-		return fmt.Errorf("saving config: %w", err)
-	}
-
-	// Step 8: success message.
-	_, _ = fmt.Fprintf(out, "✓ aimd store initialised\n  remote: %s\n  store:  %s\n  machine: %s\n",
-		redact.URL(url), storeDir, machineName)
-
-	// Step 9: point at the obvious next step.
-	printInitNextStep(out, registryPath, machineName)
-	return nil
 }
 
-// printInitNextStep points the user at what to do after init. The right next
-// step depends on what the freshly-loaded registry holds for this machine:
-//
-//   - projects already checked out here → `restore --all` re-links them all at once;
-//   - projects tracked only on other machines → this hostname isn't in the registry
-//     yet, so `restore --all` would find nothing; the user must cd into each project
-//     and run `aimd restore` once to register this machine before --all can see it;
-//   - a brand-new (empty) store → start tracking.
-func printInitNextStep(out io.Writer, registryPath, machineName string) {
-	reg, regErr := registry.LoadOrNew(registryPath)
-	if regErr != nil || len(reg.Projects) == 0 {
-		_, _ = fmt.Fprintf(out, "\nNext: cd into a project and run `aimd track <file>` to start tracking.\n")
-		return
-	}
-	if local, _ := machineLocalProjects(reg, machineName); len(local) > 0 {
-		_, _ = fmt.Fprintf(out, "\nNext: run `aimd restore --all` to materialise your tracked files.\n")
-		return
-	}
-	// The store holds projects, but none checked out on this machine yet.
-	_, _ = fmt.Fprintf(out, "\nNext: cd into each of your projects and run `aimd restore` to re-link its tracked files.\n")
-}
-
-// cloneOrInit sets up the store at storeDir from the given remote URL.
-// If storeDir already contains a git repo, it ensures the remote URL is
-// correct without re-cloning — this handles re-runs and store recovery.
-// Otherwise it tries git clone; if the remote is empty/unreachable it falls
-// back to git init + remote add.
-func cloneOrInit(url, storeDir string) error {
-	// Existing git repo: skip clone, just fix the remote if needed.
-	if _, err := os.Stat(filepath.Join(storeDir, ".git")); err == nil {
-		return ensureRemote(url, storeDir)
-	}
-
-	// Create the folders first: git would make them readable by everyone, while a
-	// clone into an existing empty folder keeps that folder's mode.
-	if err := os.MkdirAll(storeDir, 0o700); err != nil {
-		return fmt.Errorf("creating store directory: %w", err)
-	}
-	if err := tightenPrivateDirs(storeDir); err != nil {
-		return err
-	}
-
-	cloneOut, err := store.GitCommand("clone", url, storeDir).CombinedOutput()
-	if err == nil {
-		return nil
-	}
-	// Clone failed — assume empty/new remote.
-	if initErr := gitLocalInit(url, storeDir); initErr != nil {
-		return fmt.Errorf("clone failed (%s) and local init also failed: %w",
-			redact.Text(strings.TrimSpace(string(cloneOut))), initErr)
-	}
-	return nil
-}
-
-// ensureRemote makes sure the git repo at storeDir has origin pointing to url.
-// If origin already points to url it is a no-op. If origin exists with a
-// different URL it is updated. If no origin exists one is added.
-func ensureRemote(url, storeDir string) error {
-	out, err := store.GitCommand("-C", storeDir, "remote", "get-url", "origin").CombinedOutput()
-	if err == nil {
-		if strings.TrimSpace(string(out)) == url {
-			return nil
-		}
-		if out, err := store.GitCommand("-C", storeDir, "remote", "set-url", "origin", url).CombinedOutput(); err != nil {
-			return fmt.Errorf("git remote set-url: %w — %s", err, strings.TrimSpace(string(out)))
-		}
-		return nil
-	}
-	if out, err := store.GitCommand("-C", storeDir, "remote", "add", "origin", url).CombinedOutput(); err != nil {
-		return fmt.Errorf("git remote add origin: %w — %s", err, strings.TrimSpace(string(out)))
-	}
-	return nil
-}
-
-// gitLocalInit runs `git init` in storeDir and adds url as the origin remote.
-func gitLocalInit(url, storeDir string) error {
-	if out, err := store.GitCommand("init", "-b", "main", storeDir).CombinedOutput(); err != nil {
-		return fmt.Errorf("git init: %w — %s", err, strings.TrimSpace(string(out)))
-	}
-	if out, err := store.GitCommand("-C", storeDir, "remote", "add", "origin", url).CombinedOutput(); err != nil {
-		return fmt.Errorf("git remote add origin: %w — %s", err, strings.TrimSpace(string(out)))
-	}
-	return nil
-}
-
-// scaffoldStore creates the store directory layout and makes the initial commit.
-func scaffoldStore(storeDir, registryPath string, out io.Writer) error {
-	// Create required directories.
-	for _, dir := range []string{
-		filepath.Join(storeDir, ".aimd"),
-		filepath.Join(storeDir, "repos"),
-		filepath.Join(storeDir, "metadata"),
-	} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return fmt.Errorf("creating store directory %s: %w", dir, err)
+func (a *app) setUp(address string) error {
+	// Commands run in any folder, so the address must mean the same everywhere.
+	if _, err := os.Stat(address); err == nil {
+		if address, err = filepath.Abs(address); err != nil {
+			return fmt.Errorf("finding the repository: %w", err)
 		}
 	}
-
-	// Write registry.json.
-	if err := registry.Save(registryPath, registry.New()); err != nil {
-		return fmt.Errorf("writing registry.json: %w", err)
+	old, err := home.LoadConfig(a.home)
+	if err != nil && !errors.Is(err, home.ErrNoConfig) {
+		return fmt.Errorf("reading the present setup: %w", err)
 	}
-
-	// Stage all files.
-	if gitOut, err := store.GitCommand("-C", storeDir, "add", ".").CombinedOutput(); err != nil {
-		return fmt.Errorf("git add: %w — %s", err, strings.TrimSpace(string(gitOut)))
+	if a.dryRun {
+		a.ok("Would set up aimd in %s with %s", a.home, redact.URL(address))
+		return a.dry()
 	}
-
-	// Initial commit.
-	commitArgs := append([]string{"-C", storeDir}, store.CommitIdentityArgs...)
-	commitArgs = append(commitArgs, "commit", "-m", "init: scaffold aimd store")
-	commitCmd := store.GitCommand(commitArgs...)
-	if gitOut, err := commitCmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("git commit: %w — %s", err, strings.TrimSpace(string(gitOut)))
+	s, err := history.Init(a.store, address)
+	if errors.Is(err, history.ErrOtherAddress) {
+		now := "another repository"
+		if old != nil {
+			now = redact.URL(old.Remote)
+		}
+		return fmt.Errorf("aimd already uses %s, with its store in %s; to start with another one, move %s away first", now, a.store, a.home)
 	}
-
-	// Push to remote — non-fatal if it fails (offline scenario).
-	pushOut, err := store.GitCommand("-C", storeDir, "push", "origin", "HEAD:main").CombinedOutput()
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "warning: could not push to remote (offline or no upstream branch set). Run `git push` manually.\n  (%s)\n",
-			redact.Text(strings.TrimSpace(string(pushOut))))
+		return fmt.Errorf("setting up the private store: %w", err)
 	}
+	if err := home.Tighten(a.home, a.store); err != nil {
+		return fmt.Errorf("protecting your files: %w", err)
+	}
+	now := home.Config{Remote: address, MachineName: a.machine}
+	if old != nil && *old == now {
+		a.ok("aimd is already set up with %s", redact.URL(address))
+		return nil
+	}
+	if err := now.Save(a.home); err != nil {
+		return fmt.Errorf("saving the setup: %w", err)
+	}
+	a.ok("aimd is set up")
+	a.info("private repository: %s", redact.URL(address))
+	a.info("this machine: %s", a.machine)
+	return a.next(&engine.Engine{Home: a.home, Store: s})
+}
 
+// next says how to go on after init.
+func (a *app) next(e *engine.Engine) error {
+	known, err := e.Projects()
+	if err != nil {
+		return err //nolint:wrapcheck // says what to do
+	}
+	var away []string
+	for _, k := range known {
+		if k.Root == "" {
+			away = append(away, k.Name)
+		}
+	}
+	if len(away) == 0 {
+		a.info("Next: go to a project and run `aimd track <path>`")
+		return nil
+	}
+	a.info("Next: go to each project and run `aimd relocate <project>`, then `aimd restore`: %s", list(away))
 	return nil
 }
 
-func init() {
-	initCmd.Flags().BoolVarP(&initYes, "yes", "y", false, "Skip all confirmation prompts")
-	rootCmd.AddCommand(initCmd)
+func (a *app) relocateCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:     "relocate [<project>]",
+		GroupID: "setup",
+		Short:   "Tell aimd that a project is in this folder now",
+		Long: `Run this in the new folder of a project after moving it, or on a new machine. Files
+are not touched. Run 'aimd restore' afterwards to put back those that are missing.
+
+The project can be left out if its Git remote says which one it is.`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			e, err := a.openToWrite()
+			if err != nil {
+				return err
+			}
+			return a.relocate(e, args)
+		},
+	}
+}
+
+func (a *app) relocate(e *engine.Engine, args []string) error {
+	known, err := e.Projects()
+	if err != nil {
+		return err //nolint:wrapcheck // says what to do
+	}
+	var k engine.Known
+	if len(args) > 0 {
+		if k, err = pick(known, args[0]); err != nil {
+			return err
+		}
+	} else {
+		// This folder may be refused for now, but its project is known.
+		p, _, _ := e.ProjectFor(".")
+		i := slices.IndexFunc(known, func(k engine.Known) bool { return p.Key != "" && k.Key == p.Key })
+		if i < 0 {
+			return fmt.Errorf("it is not clear which project this is; run `aimd relocate <project>` with one of: %s", list(names(known)))
+		}
+		k = known[i]
+	}
+	r, err := e.Relocate(k.Key, ".")
+	if err != nil {
+		return err //nolint:wrapcheck // says what to do
+	}
+	if a.dryRun {
+		a.ok("%s would be at %s", k.Name, r.Project.Root)
+		return a.dry()
+	}
+	a.ok("%s is at %s now", k.Name, r.Project.Root)
+	a.visible(r.Visible, r.InGit)
+	a.info("Run `aimd restore` to put back files that are missing")
+	return nil
+}
+
+func names(known []engine.Known) []string {
+	var all []string
+	for _, k := range known {
+		all = append(all, k.Name)
+	}
+	return all
+}
+
+// pick finds a project by its key or name.
+func pick(known []engine.Known, given string) (engine.Known, error) {
+	var found []engine.Known
+	for _, k := range known {
+		if k.Key == given {
+			return k, nil
+		}
+		if k.Name == given {
+			found = append(found, k)
+		}
+	}
+	switch len(found) {
+	case 0:
+		return engine.Known{}, fmt.Errorf("there is no project %q; aimd knows: %s", given, list(names(known)))
+	case 1:
+		return found[0], nil
+	}
+	var keys []string
+	for _, k := range found {
+		keys = append(keys, k.Key)
+	}
+	return engine.Known{}, fmt.Errorf("%q is the name of several projects; use one of these instead: %s", given, list(keys))
 }

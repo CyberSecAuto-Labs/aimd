@@ -1,193 +1,107 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
-	"io"
-	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
 
-	"github.com/CyberSecAuto-Labs/aimd/internal/output"
-	"github.com/CyberSecAuto-Labs/aimd/internal/project"
-	"github.com/CyberSecAuto-Labs/aimd/internal/registry"
-	"github.com/CyberSecAuto-Labs/aimd/internal/store"
+	"github.com/CyberSecAuto-Labs/aimd/internal/engine"
+	"github.com/CyberSecAuto-Labs/aimd/internal/history"
 )
 
-var (
-	logAll   bool
-	logLimit int
-)
-
-var logCmd = &cobra.Command{
-	Use:     "log",
-	GroupID: "inspect",
-	Short:   "Show the history of store changes for tracked files",
-	Long: `List past store changes — what verb ran, which files it touched, on which
-machine, and how long ago.
-
-By default log reports the current project only. Use --all to report history
-across every registered project, and --limit to cap the number of entries.
-
-log is read-only and offline: it reads structured fields from git trailers in
-the store's commit history, never from the human-readable subject line.`,
-	Args: cobra.NoArgs,
-	RunE: func(cmd *cobra.Command, _ []string) error {
-		return RunLog(storePath, logAll, logLimit, cmd.OutOrStdout())
-	},
+func (a *app) logCmd() *cobra.Command {
+	var all bool
+	var limit int
+	c := &cobra.Command{
+		Use:     "log [<path>]",
+		GroupID: "inspect",
+		Short:   "List the saved versions of this project, or of one file or folder",
+		Long: `List saved versions, newest first, with the id that 'aimd restore <path> --version'
+takes. With -v, also show on which machine and with which command they were saved.`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			e, err := a.open()
+			if err != nil {
+				return err
+			}
+			if all {
+				if len(args) > 0 {
+					return errors.New("--all goes without a path")
+				}
+				return a.logAll(e, limit)
+			}
+			path := "."
+			if len(args) > 0 {
+				path = args[0]
+			}
+			p, rel, err := e.Locate(path)
+			if err != nil {
+				return err //nolint:wrapcheck // says what to do
+			}
+			n, err := a.log(e, p.Key, rel, limit)
+			if err == nil && n == 0 && rel == "" {
+				a.notTracked(p)
+			} else if err == nil && n == 0 {
+				a.plain("There is no saved version of %s", rel)
+			}
+			return err
+		},
+	}
+	c.Flags().BoolVar(&all, "all", false, "List every project")
+	c.Flags().IntVar(&limit, "limit", 20, "The most versions to list per project, 0 for all")
+	return c
 }
 
-// RunLog is the testable core of the log command.
-//
-// storeDir is the resolved path to ~/.aimd/store.
-// all reports history across every registered project instead of just the
-// current one. limit caps the number of entries shown (0 = no limit). out
-// receives all user-facing output.
-func RunLog(storeDir string, all bool, limit int, out io.Writer) error {
-	if err := verifyStore(storeDir); err != nil {
-		return err
-	}
-
-	registryPath := filepath.Join(storeDir, ".aimd", "registry.json")
-	reg, err := registry.LoadOrNew(registryPath)
+func (a *app) logAll(e *engine.Engine, limit int) error {
+	known, err := e.Projects()
 	if err != nil {
-		return fmt.Errorf("loading registry: %w", err)
+		return err //nolint:wrapcheck // says what to do
 	}
-
-	entries, err := store.Log(storeDir)
-	if err != nil {
-		return fmt.Errorf("reading store history: %w", err)
-	}
-
-	// Resolve scope: in single-project mode, identify the current project's key
-	// (for trailer matching) and display name (for legacy-commit matching).
-	var wantKey, wantName string
-	if !all {
-		proj, derr := project.Detect()
-		if derr != nil {
-			return fmt.Errorf("not inside a tracked project — cd into one or pass --all (%w)", derr)
+	for i, k := range known {
+		if i > 0 {
+			_, _ = fmt.Fprintln(a.Out)
 		}
-		wantKey = proj.Key
-		if p, ok := registry.GetProject(reg, proj.Key); ok && p.DisplayName != "" {
-			wantName = p.DisplayName
-		} else {
-			wantName = filepath.Base(proj.Root)
+		a.plain("%s", k.Name)
+		if _, err := a.log(e, k.Key, "", limit); err != nil {
+			return err
 		}
 	}
-
-	scope := "all projects"
-	if !all {
-		scope = displayOr(wantName, wantKey)
-	}
-	_, _ = fmt.Fprintf(out, "aimd log • %s\n\n", scope)
-
-	shown := 0
-	for _, e := range entries {
-		if !all && !entryMatchesProject(e, wantKey, wantName) {
-			continue
-		}
-		printLogEntry(out, e, all, reg)
-		shown++
-		if limit > 0 && shown >= limit {
-			break
-		}
-	}
-
-	if shown == 0 {
-		_, _ = fmt.Fprintf(out, "No history yet.\n")
-	}
-
 	return nil
 }
 
-// entryMatchesProject reports whether a log entry belongs to the project
-// identified by key/name. Trailer-bearing entries match on the project key;
-// legacy entries fall back to a best-effort match on the display name parsed
-// from the commit subject.
-func entryMatchesProject(e store.LogEntry, key, name string) bool {
-	if e.ProjectKey != "" {
-		return e.ProjectKey == key
+func (a *app) log(e *engine.Engine, key, path string, limit int) (int, error) {
+	versions, err := e.Store.Log(key, path, limit)
+	if err != nil {
+		return 0, fmt.Errorf("reading the history: %w", err)
 	}
-	return e.DisplayName != "" && e.DisplayName == name
-}
-
-// printLogEntry renders one history line. In --all mode it includes the project
-// label so entries from different projects stay distinguishable.
-func printLogEntry(out io.Writer, e store.LogEntry, all bool, reg *registry.Registry) {
-	when := "unknown"
-	if !e.When.IsZero() {
-		when = relativeTime(e.When)
-	}
-
-	files := "—"
-	if len(e.Files) > 0 {
-		files = output.Line(strings.Join(e.Files, ", "))
-	} else if e.Legacy {
-		files = "(files not recorded)"
-	}
-
-	machine := output.Line(e.Machine)
-	if machine == "" {
-		machine = "?"
-	}
-
-	if all {
-		_, _ = fmt.Fprintf(out, "  %-10s %-9s %-18s %s  (%s)\n",
-			when, output.Line(logVerbLabel(e.Verb)), output.Line(projectLabel(e, reg)), files, machine)
-	} else {
-		_, _ = fmt.Fprintf(out, "  %-10s %-9s %s  (%s)\n",
-			when, output.Line(logVerbLabel(e.Verb)), files, machine)
-	}
-}
-
-// logVerbLabel renders a verb as a lowercase past-tense word for the log line.
-func logVerbLabel(verb string) string {
-	switch verb {
-	case "track":
-		return "tracked"
-	case "untrack":
-		return "untracked"
-	case "restore":
-		return "restored"
-	case "sync":
-		return "synced"
-	case "remove":
-		return "removed"
-	case "":
-		return "changed"
-	default:
-		return verb
-	}
-}
-
-// projectLabel resolves the human label for an entry's project, preferring the
-// registry display name, then the subject-parsed name, then the raw key.
-func projectLabel(e store.LogEntry, reg *registry.Registry) string {
-	if e.ProjectKey != "" {
-		if p, ok := reg.Projects[e.ProjectKey]; ok && p != nil && p.DisplayName != "" {
-			return p.DisplayName
+	for _, v := range versions {
+		what := describe(v, path)
+		if a.verbose {
+			what += fmt.Sprintf("  (%s on %s)", v.Verb, v.Machine)
 		}
-		if e.DisplayName != "" {
-			return e.DisplayName
+		a.plain("%s  %-12s  %s", short(v.ID), ago(v.When), what)
+	}
+	return len(versions), nil
+}
+
+// describe says what a version changed.
+func describe(v history.Version, path string) string {
+	if len(v.Changes) == 1 && v.Changes[0].Path == path {
+		return v.Changes[0].Kind.String()
+	}
+	var parts []string
+	for _, kind := range []history.ChangeKind{history.Changed, history.Added, history.Deleted} {
+		var paths []string
+		for _, c := range v.Changes {
+			if c.Kind == kind {
+				paths = append(paths, c.Path)
+			}
 		}
-		return e.ProjectKey
+		if len(paths) > 0 {
+			parts = append(parts, kind.String()+" "+list(paths))
+		}
 	}
-	if e.DisplayName != "" {
-		return e.DisplayName
-	}
-	return "?"
-}
-
-// displayOr returns name when non-empty, else fallback.
-func displayOr(name, fallback string) string {
-	if name != "" {
-		return name
-	}
-	return fallback
-}
-
-func init() {
-	logCmd.Flags().BoolVar(&logAll, "all", false, "Show history across all registered projects")
-	logCmd.Flags().IntVar(&logLimit, "limit", 20, "Maximum number of entries to show (0 = no limit)")
-	rootCmd.AddCommand(logCmd)
+	return strings.Join(parts, "; ")
 }

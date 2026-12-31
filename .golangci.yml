@@ -50,10 +50,6 @@ linters:
       - path: ^internal/(home|history|projfs|lock)/
         linters:
           - forbidigo
-      # Written before the rule existed. No new file belongs here.
-      - path: ^(cmd/(init|private|restore|track|untrack)|internal/exclude/exclude|internal/link/symlink|internal/registry/registry|internal/store/(ops|reset))\.go$
-        linters:
-          - forbidigo
 
 formatters:
   enable:

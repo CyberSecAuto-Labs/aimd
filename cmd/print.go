@@ -1,0 +1,230 @@
+package cmd
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/CyberSecAuto-Labs/aimd/internal/capture"
+	"github.com/CyberSecAuto-Labs/aimd/internal/engine"
+	"github.com/CyberSecAuto-Labs/aimd/internal/history"
+	"github.com/CyberSecAuto-Labs/aimd/internal/output"
+	"github.com/CyberSecAuto-Labs/aimd/internal/projfs"
+)
+
+// line prints one line. Names in it may come from files, so nothing in them can start
+// a line of its own.
+func (a *app) line(color output.Color, mark, format string, args ...any) {
+	if color != "" {
+		mark = output.Colorize(a.Out, color, mark)
+	}
+	_, _ = fmt.Fprintln(a.Out, mark+" "+output.Line(fmt.Sprintf(format, args...)))
+}
+
+func (a *app) ok(format string, args ...any)     { a.line(output.Green, "✓", format, args...) }
+func (a *app) change(format string, args ...any) { a.line(output.Yellow, "✎", format, args...) }
+func (a *app) warn(format string, args ...any)   { a.line(output.Yellow, "⚠", format, args...) }
+func (a *app) bad(format string, args ...any)    { a.line(output.Red, "✗", format, args...) }
+func (a *app) info(format string, args ...any)   { a.line("", " ", format, args...) }
+
+func (a *app) plain(format string, args ...any) {
+	_, _ = fmt.Fprintln(a.Out, output.Line(fmt.Sprintf(format, args...)))
+}
+
+func (a *app) prompt(question string) {
+	_, _ = fmt.Fprint(a.Out, output.Colorize(a.Out, output.Yellow, "?")+" "+output.Line(question))
+}
+
+// notTracked says how to start, for a project without tracked files.
+func (a *app) notTracked(p engine.Project) {
+	a.plain("Nothing is tracked in %s yet. Run `aimd track <path>` to start.", p.Name)
+}
+
+// dry ends the output of a dry run.
+func (a *app) dry() error {
+	a.info("Nothing was changed (dry run)")
+	return nil
+}
+
+// files is "1 file" or "3 files".
+func files(n int) string { return count(n, "file") }
+
+func count(n int, noun string) string {
+	if n == 1 {
+		return "1 " + noun
+	}
+	return fmt.Sprintf("%d %ss", n, noun)
+}
+
+func changes(changed, added, deleted []string) string {
+	var parts []string
+	for _, c := range []struct {
+		paths []string
+		what  string
+	}{{changed, "changed"}, {added, "new"}, {deleted, "deleted"}} {
+		if len(c.paths) > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", len(c.paths), c.what))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// list names a few paths and counts the rest.
+func list(paths []string) string {
+	const most = 8
+	if len(paths) <= most+1 {
+		return strings.Join(paths, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(paths[:most], ", "), len(paths)-most)
+}
+
+func isAre(paths []string) string {
+	if len(paths) == 1 {
+		return "is"
+	}
+	return "are"
+}
+
+// ago says how long ago something was.
+func ago(t time.Time) string {
+	d := time.Since(t)
+	hours := int(d.Hours())
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return count(int(d.Minutes()), "minute") + " ago"
+	case hours < 24:
+		return count(hours, "hour") + " ago"
+	case hours < 48:
+		return "yesterday"
+	case hours < 24*30:
+		return count(hours/24, "day") + " ago"
+	default:
+		return t.Local().Format("2006-01-02")
+	}
+}
+
+func short(id history.CommitID) string { return string(id[:min(len(id), 7)]) }
+
+// shown is a tracked path as a user would write it.
+func shown(t history.Tracked) string {
+	if t.Dir {
+		return t.Path + "/"
+	}
+	return t.Path
+}
+
+// saved prints what a save did.
+func (a *app) saved(r engine.Report) {
+	what := changes(r.Result.Changed, r.Result.New, r.Result.Deleted)
+	switch {
+	case a.dryRun && what != "":
+		a.ok("Would save %s", what)
+	case a.dryRun:
+		a.ok("There is nothing to save")
+	case what != "":
+		a.ok("Saved %s", what)
+	case r.Made:
+		a.ok("Saved")
+	case r.Push == history.Pushed:
+		a.ok("Everything was saved already, but not pushed")
+	case r.Push == history.NothingToPush:
+		a.ok("Everything was saved already")
+	default:
+		a.ok("Everything is saved")
+	}
+}
+
+// pushed prints what became of a push.
+func (a *app) pushed(state history.PushState, problem string) {
+	switch state {
+	case history.Pushed:
+		a.ok("Pushed to your private store")
+	case history.Offline, history.Rejected:
+		a.warn("Not pushed, the next save tries again: %s", strings.TrimSpace(problem))
+	case history.UnknownSaves:
+		a.warn("Not pushed: your private store has saves this machine doesn't know. Run `aimd save` to decide")
+	case history.NotPushed, history.NothingToPush:
+	}
+}
+
+// attention prints what a save could not do as usual.
+func (a *app) attention(r engine.Report) {
+	a.visible(r.Visible, r.InGit)
+	a.held(r.Result.Held)
+	a.kept(r.Kept)
+	for _, w := range r.Warnings {
+		a.warn("%s", w)
+	}
+	n := 0
+	for _, why := range r.Result.Skipped {
+		if why != capture.Refused { // that was the user's own choice
+			n++
+		}
+	}
+	if n > 0 {
+		a.info("%s %s not saved, `aimd status` says why", files(n), map[bool]string{true: "is", false: "are"}[n == 1])
+	}
+}
+
+func (a *app) visible(visible, inGit []string) {
+	for _, p := range inGit {
+		a.warn("%s is already in this project's Git, so it can't be hidden", p)
+	}
+	for _, p := range visible {
+		a.warn("%s can be seen by Git, because a rule in this project's .gitignore shows it", p)
+	}
+}
+
+func (a *app) held(held map[string]capture.Reason) {
+	var gone []string
+	for _, p := range slices.Sorted(maps.Keys(held)) {
+		switch why := held[p]; why {
+		case capture.Deleted:
+			gone = append(gone, p)
+		case capture.LikelySecret:
+			a.warn("%s is not saved: it %s. Run `aimd save` in a terminal to decide", p, why)
+		default:
+			a.warn("%s is not saved for now: %s. The next save tries again", p, reason(why))
+		}
+	}
+	if len(gone) > 0 {
+		a.warn("%s %s gone, but not recorded as deleted: %s. Run `aimd save` in a terminal to decide", files(len(gone)), isAre(gone), list(gone))
+	}
+}
+
+func (a *app) kept(kept []projfs.Leftover) {
+	for _, l := range kept {
+		name := l.Note.Path
+		if name == "" {
+			name = "a file"
+		}
+		a.warn("An edit to %s came in during a restore and is not saved. It is in %s", name, l.Where)
+	}
+}
+
+func (a *app) otherBranches(found map[string][]string) {
+	for _, p := range slices.Sorted(maps.Keys(found)) {
+		word := "branch"
+		if len(found[p]) > 1 {
+			word = "branches"
+		}
+		a.warn("%s is also on the %s %s. Switching to it replaces your file without a warning", p, word, list(found[p]))
+	}
+}
+
+// reason completes "it is not saved: …".
+func reason(r capture.Reason) string {
+	switch r {
+	case capture.LikelySecret, capture.Changing, capture.Unreadable, capture.KindChanged:
+		return "it " + r.String()
+	case capture.TooBig, capture.Link, capture.Special, capture.NestedRepo:
+		return "it is " + r.String()
+	case capture.Refused, capture.BadName, capture.Deleted:
+		return r.String()
+	}
+	return r.String()
+}
