@@ -175,6 +175,39 @@ func TestEditSharedDeleteKeepsOtherWriter(t *testing.T) {
 	wantShared(t, path, "theirs\n")
 }
 
+// The version by somebody else may be one that must not be edited at all. It goes back
+// to its place, and the error says why.
+func TestEditSharedPutsBackWhatItMayNotEdit(t *testing.T) {
+	refused := errors.New("not ours")
+	for name, want := range map[string][]byte{"change": []byte("ours 2\n"), "delete": nil} {
+		t.Run(name, func(t *testing.T) {
+			d, path, _ := shared(t)
+			if err := d.EditShared(projfs.Exclude, addLine("ours 1\n")); err != nil {
+				t.Fatal(err)
+			}
+			once := false
+			atSwap(d, func() {
+				if !once {
+					once = true
+					if err := os.WriteFile(path, []byte("theirs\n"), 0o600); err != nil {
+						t.Error(err)
+					}
+				}
+			})
+			err := d.EditShared(projfs.Exclude, func(old []byte) ([]byte, error) {
+				if bytes.HasPrefix(old, []byte("ours")) {
+					return want, nil
+				}
+				return nil, refused
+			})
+			if !errors.Is(err, refused) {
+				t.Errorf("EditShared = %v", err)
+			}
+			wantShared(t, path, "theirs\n")
+		})
+	}
+}
+
 func TestEditSharedGivesUpWithoutLosingAnything(t *testing.T) {
 	d, path, stage := shared(t)
 	if err := d.EditShared(projfs.Exclude, addLine("start\n")); err != nil {
