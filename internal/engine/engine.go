@@ -79,8 +79,13 @@ func (e *Engine) begin(p Project) (*session, error) {
 	if err != nil {
 		return nil, err
 	}
+	return s.start(p)
+}
+
+func (s *session) start(p Project) (*session, error) {
 	s.p = p
-	if err = s.unchanged(); err == nil {
+	err := s.unchanged()
+	if err == nil {
 		err = s.open()
 	}
 	if err == nil {
@@ -94,7 +99,7 @@ func (e *Engine) begin(p Project) (*session, error) {
 }
 
 // enter takes the lock and looks at the store.
-func (e *Engine) enter() (_ *session, err error) {
+func (e *Engine) enter() (*session, error) {
 	wait := e.LockWait
 	if wait == 0 {
 		wait = lock.DefaultTimeout
@@ -103,12 +108,19 @@ func (e *Engine) enter() (_ *session, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("waiting for the store: %w", err)
 	}
-	s := &session{e: e, release: func() { _ = held.Release() }}
-	defer func() {
-		if err != nil {
-			s.end()
-		}
-	}()
+	s, err := e.load()
+	if err != nil {
+		_ = held.Release()
+		return nil, err
+	}
+	s.release = func() { _ = held.Release() }
+	return s, nil
+}
+
+// load looks at the store without a lock, for commands that change nothing. What a
+// save has committed never changes, so another aimd cannot get in the way.
+func (e *Engine) load() (_ *session, err error) {
+	s := &session{e: e, release: func() {}}
 	if err := e.Store.Check(); err != nil {
 		return nil, fmt.Errorf("the private store: %w", err)
 	}
