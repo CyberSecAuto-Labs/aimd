@@ -24,6 +24,7 @@ var (
 	ErrNotFolder = errors.New("not an ordinary folder")
 	ErrExists    = errors.New("a file is already there")
 	ErrTooSoon   = errors.New("replaced less than a day ago")
+	ErrKept      = errors.New("aimd keeps it")
 	ErrMoved     = errors.New("the folder was moved or replaced meanwhile")
 	ErrOtherDisk = errors.New("on another disk, so aimd cannot replace files there safely")
 )
