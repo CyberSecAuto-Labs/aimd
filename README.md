@@ -12,28 +12,24 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License"></a>
 </p>
 
-Keep your private AI context files (`CLAUDE.md`, `AGENTS.md`) out of shared repos, versioned and synced through your own Git store.
+Keep your private AI context files (`CLAUDE.md`, `AGENTS.md`, a folder of notes) out of shared repos, and save every version in a private Git repository of your own.
 
 ## Quick example
 
 ```bash
-# Track a file — moves it to your private store, symlinks it back
-aimd track CLAUDE.md
-
-# On another machine — cd into a project and restore its symlinks
-aimd restore
-
-# Keep the store in sync
-aimd sync
+aimd track AGENTS.md notes/     # hide them from the project's Git, and save them
+aimd save                       # save and push what changed
+aimd log notes/plan.md          # list the saved versions
+aimd restore notes/plan.md      # go back to the last save
 ```
 
-The tracked file stays available in your project directory (via symlink), is hidden from `git status` (via `.git/info/exclude`), and is versioned and synced through your own private Git remote.
+Your files stay ordinary files, right where they are. They no longer show up in `git status`, but your AI tools can still find, read and edit them.
 
 ## Why aimd
 
-AI coding tools like Claude, Cursor, and GitHub Copilot read project-specific context files (`CLAUDE.md`, `.cursor/rules.md`, etc.) to understand your codebase. These files are valuable — but they often contain knowledge you can't or don't want to commit to a shared repository: client-specific notes, personal workflow preferences, or proprietary architectural context.
+AI coding tools like Claude, Codex, Cursor and GitHub Copilot read context files (`CLAUDE.md`, `AGENTS.md`, `.cursor/rules`) to understand your codebase. These files often contain things you can't or don't want to commit to a shared repository: client-specific notes, personal preferences, or plans.
 
-**aimd** lets you track those files in a private Git store and sync them across machines — without ever committing them to the project repository.
+If you just leave them out of Git, one wrong command loses them for good. **aimd** keeps them out of the project's repository, and still gives them a history and a backup.
 
 ## Install
 
@@ -78,7 +74,7 @@ gh attestation verify <file> --repo CyberSecAuto-Labs/aimd
 
 **From source:**
 
-Clone the repository, then build and install with the Go toolchain (Go 1.23+):
+Clone the repository, then build and install with the Go toolchain (Go 1.26+):
 
 ```bash
 git clone https://github.com/CyberSecAuto-Labs/aimd.git
@@ -97,81 +93,82 @@ Shell completions are available via the built-in command, e.g. `aimd completion 
 
 ## Quickstart
 
-Set up a store once, then track and sync files from any machine.
+Create a new, empty, private repository on GitHub, GitLab or any other Git server. Then:
 
 ```bash
-# 1. Initialise your private store (clones an existing remote, or creates a new one)
-aimd init git@github.com:you/aimd-store.git
+# 1. Once per machine
+aimd init git@github.com:you/my-context.git
 
-# 2. In a project, start tracking its AI context file
+# 2. In each project: say which files are yours
 cd ~/code/my-project
-aimd track CLAUDE.md          # moved to the store, symlinked back, hidden from git status
+aimd track CLAUDE.md notes/
 
-# 3. Push your changes to the store remote
-aimd sync
+# 3. After working on them
+aimd save
+
+# Or let aimd do that by itself, for all projects
+aimd watch
 ```
 
-On a second machine, after cloning the same project:
+`aimd status` shows what is not saved yet, and `aimd doctor` checks that everything works.
 
-```bash
-aimd init git@github.com:you/aimd-store.git   # once per machine
-cd ~/code/my-project
-aimd restore                  # re-creates the CLAUDE.md symlink from the store
-```
+> **Before you switch branches:** if another branch of the project has a file with the same name as one of yours, switching to it replaces your file without a warning, because Git takes hidden files for unimportant ones. `aimd track` and `aimd status` tell you if that can happen. Run `aimd save` first, and `aimd restore <path>` brings your file back.
 
-Edit `CLAUDE.md` as usual on either machine; `aimd sync` (or `aimd watch` for automatic
-syncing) keeps the store and every machine in step.
+**Upgrading from `v0.1.0-alpha.12` or older?** Those versions replaced your files with symlinks. The new version does not read their store: it needs a new, empty repository. Before upgrading, run `aimd reset` with the old version, which puts the real files back. Then move `~/.aimd` away, upgrade, and start with `aimd init`. Your old repository stays as it is.
 
 ## How it works
 
-1. `aimd track <file>` copies the file to a private Git store (`~/.aimd/store/`), creates a symlink in its place, and adds it to `.git/info/exclude` so it never appears in `git status`.
-2. `aimd sync` commits changes and pushes to your private remote — or pulls and rebases if the remote has newer changes.
-3. `aimd restore` recreates the symlink on any machine after a fresh clone.
+```mermaid
+flowchart LR
+    files["Your files<br>in the project"] -->|"aimd save"| store["Private store<br>~/.aimd/store"]
+    store -->|push| remote["Your private<br>Git repository"]
+    store -->|"aimd restore"| files
+```
 
-No cloud dependency beyond a standard Git remote (GitHub, GitLab, Gitea, or self-hosted).
-
-<p align="center">
-  <img src="docs/assets/architecture.svg" alt="Architecture" width="300" />
-</p>
+- **Hidden from Git:** aimd lists your files in `.git/info/exclude`, which is never committed. It checks that Git really ignores them, and warns you if a rule in the project shows them anyway.
+- **Found by search:** tools built on ripgrep skip what Git ignores, so aimd also writes an `.ignore` file that brings your files back. That file is hidden from Git as well. If the project already has its own `.ignore`, aimd leaves it alone and says so.
+- **Saved one way:** a save copies from the project to the store and pushes. It never changes files in the project. Only `aimd restore` does that, and it saves your current version first.
+- **Careful with secrets and deletions:** aimd asks before it saves something that looks like a secret, and before it records several files as deleted.
+- **Plain Git:** the store is an ordinary Git repository with your files in it. You can read it without aimd.
 
 ## Commands
 
-See [docs/features.md](docs/features.md) for full per-command documentation.
+See [docs/features.md](docs/features.md) for the details.
 
 | Command | What it does |
 |---|---|
-| [`aimd init`](docs/features.md#aimd-init) | Clone or create your private context store |
-| [`aimd track`](docs/features.md#aimd-track) | Move a file into the store and symlink it back |
-| [`aimd untrack`](docs/features.md#aimd-untrack) | Stop tracking a file or directory, restoring or deleting it |
-| [`aimd sync`](docs/features.md#aimd-sync) | Push, pull, or rebase overlay changes with the remote |
-| [`aimd restore`](docs/features.md#aimd-restore) | Re-create tracked symlinks after a fresh clone |
-| [`aimd status`](docs/features.md#aimd-status) | Show the sync state of tracked files |
-| [`aimd watch`](docs/features.md#aimd-watch) | Auto-sync each project after a quiet period |
-| [`aimd resolve`](docs/features.md#aimd-resolve) | Resolve a sync conflict in the store |
-| [`aimd doctor`](docs/features.md#aimd-doctor) | Run read-only health checks on store and links |
-| [`aimd log`](docs/features.md#aimd-log) | Show the history of store changes |
-| [`aimd remove`](docs/features.md#aimd-remove) | Forget a project entirely from store and registry |
-| [`aimd reset`](docs/features.md#aimd-reset) | Restore every tracked file on this machine before uninstalling |
+| [`aimd init`](docs/features.md#aimd-init) | Set up aimd with your private repository |
+| [`aimd track`](docs/features.md#aimd-track) | Start saving files or folders |
+| [`aimd save`](docs/features.md#aimd-save) | Save what changed, and push it |
+| [`aimd restore`](docs/features.md#aimd-restore) | Put saved files back, from any version |
+| [`aimd log`](docs/features.md#aimd-log) | List the saved versions |
+| [`aimd status`](docs/features.md#aimd-status) | Show what changed and what needs attention |
+| [`aimd watch`](docs/features.md#aimd-watch) | Save every project by itself |
+| [`aimd doctor`](docs/features.md#aimd-doctor) | Check that everything works |
+| [`aimd untrack`](docs/features.md#aimd-untrack) | Stop saving a file or folder |
+| [`aimd relocate`](docs/features.md#aimd-relocate) | Tell aimd that a project moved |
+| [`aimd remove`](docs/features.md#aimd-remove) | Stop saving a whole project |
+| [`aimd reset`](docs/features.md#aimd-reset) | Undo aimd's changes before uninstalling |
 
 ## FAQ
 
-**Will aimd pollute my project's `git status` or commit anything to the shared repo?**
-No. Tracked files are added to `.git/info/exclude` (a local, uncommitted ignore list), so
-they never show up in `git status` and are never committed to the project repo. The real
-content lives in your separate private store.
+**Can my files end up in the project's repository?**
+Not by accident. Git ignores them, so `git add .` skips them. `git add -f <file>` still adds one, and a file that the project's Git already has cannot be hidden: aimd tells you if you track one.
+
+**Does aimd keep two machines in step?**
+No. It saves the files of one machine. Another machine can use the same private repository to get files back with `aimd relocate` and `aimd restore`, but aimd never merges changes. If both machines save the same project, aimd notices, stops pushing and asks which files to continue with. The other versions stay in the history.
+
+**Does it work outside Git repositories?**
+Yes. The folder in which you first run `aimd track` becomes the project.
+
+**What if I am offline?**
+Saves are kept on your machine and pushed next time.
+
+**What does it not save?**
+Files over 50 MB, symlinks, and Git checkouts inside a tracked folder. `aimd status` lists them.
 
 **Do I need a special server?**
-No. The store is just a Git repository. Any standard remote works — GitHub, GitLab, Gitea,
-or a self-hosted box you can `git push` to.
-
-**What happens to my file when I track it?**
-The original is copied into the store and replaced in place with a symlink, so every tool
-that reads it keeps working. `aimd untrack` reverses this (restoring is the default), putting
-the real file back in your project.
-
-**Can I edit the same file on two machines?**
-Yes. `aimd sync` rebases divergent changes; if the same lines conflict, sync stops safely
-and `aimd resolve` walks you through fixing it.
+No, any Git server works, also your own.
 
 ## License
 
