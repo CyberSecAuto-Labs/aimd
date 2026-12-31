@@ -280,6 +280,9 @@ func (s *Store) refuseOld(at CommitID) error {
 	return nil
 }
 
+// Dir returns the store's folder.
+func (s *Store) Dir() string { return s.dir }
+
 // Head returns the last save, or "" when there is none.
 func (s *Store) Head() (CommitID, error) { return s.ref(mainRef) }
 
