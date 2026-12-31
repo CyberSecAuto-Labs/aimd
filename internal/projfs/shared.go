@@ -301,7 +301,7 @@ func (d *Dir) forgetShared() {
 	names, _ := stage.Readdirnames(-1)
 	for _, name := range names {
 		if at, is, ok := sharedParts(name); ok && d.now().Sub(at) >= keepFor {
-			_ = d.drop(stage, name, is) // stays if it changed: see ChangedCopies
+			_ = d.drop(stage, strings.TrimSuffix(name, goingSuffix), is) // stays if it changed: see ChangedCopies
 		}
 	}
 }
