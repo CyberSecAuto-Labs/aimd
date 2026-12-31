@@ -33,3 +33,12 @@ func TestMainKeepsAwayFromRealData(t *testing.T) {
 		t.Errorf("AIMD_HOME = %q, want a temporary folder", home)
 	}
 }
+
+func TestGitIgnoresTheCallersRepository(t *testing.T) {
+	a, b := testkit.NewRemote(t), testkit.NewRemote(t)
+	t.Setenv("GIT_DIR", a)
+	testkit.Git(t, b, "config", "aimd.test", "yes")
+	if got := testkit.Git(t, b, "config", "--file", b+"/config", "aimd.test"); got != "yes\n" {
+		t.Errorf("the setting is not in the repository it was meant for: %q", got)
+	}
+}
