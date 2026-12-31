@@ -2,76 +2,151 @@ package projfs
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-var beforeSharedSwap = func() {} // for tests
+// Shared is a file that other programs also write.
+type Shared int
 
-const sharedTries = 5
+// The shared files.
+const (
+	Exclude    Shared = iota // info/exclude in the git folder
+	SearchFile               // .ignore in the project
+)
 
-// EditShared changes a file that other programs also write, such as
-// .git/info/exclude. edit gets the current content, nil when there is no file, and
-// returns the new one, nil to delete the file. It may run more than once: if
-// somebody else changed the file in between, it runs again on their version.
-// stage is a private folder on the same disk.
-func EditShared(path, stage string, edit func(old []byte) ([]byte, error)) error {
-	for _, dir := range []string{filepath.Dir(path), stage} {
-		mode := os.FileMode(0o755)
-		if dir == stage {
-			mode = 0o700
-		}
-		if err := os.MkdirAll(dir, mode); err != nil {
-			return fmt.Errorf("creating %s: %w", dir, err)
-		}
+// SearchFileName is the name of SearchFile.
+const SearchFileName = ".ignore"
+
+// openShared opens the folder that holds a shared file.
+func (d *Dir) openShared(s Shared) (*os.File, string, error) {
+	if s == SearchFile {
+		dir, name, err := d.openParent(SearchFileName, false)
+		return dir, name, err
 	}
-	defer func() { _ = os.Remove(stage) }() // only when empty
-	e := &sharedEdit{path: path, stage: stage, edit: edit}
-	var err error
-	for range sharedTries {
-		var done bool
-		if done, err = e.try(); done || err != nil {
-			break
-		}
-		err = fmt.Errorf("%s: %w", path, ErrChanging)
+	if d.git == nil {
+		return nil, "", fmt.Errorf("%s is not a git repository", d.path)
 	}
+	if err := makeFolder(d.git, "info", 0o755); err != nil {
+		return nil, "", err
+	}
+	dir, err := openFolder(d.git, "info")
+	return dir, "exclude", err
+}
+
+// ReadShared returns the content of a shared file, nil if there is none. A symlink
+// or anything else that is not an ordinary file is ErrNotFile.
+func (d *Dir) ReadShared(s Shared) ([]byte, error) {
+	dir, name, err := d.openShared(s)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dir.Close() }()
+	b, _, err := d.sharedContent(dir, name)
+	return b, err
+}
+
+func (d *Dir) sharedContent(dir *os.File, name string) ([]byte, os.FileMode, error) {
+	c, err := d.readIn(dir, name, SizeLimit)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, 0o644, nil
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	st, err := lstatat(dir, name)
+	if err != nil {
+		return nil, 0, err
+	}
+	return append([]byte{}, c.Bytes...), os.FileMode(st.Mode) & 0o777, nil
+}
+
+const sharedTries = 6
+
+// EditShared changes a shared file. edit gets the current content, nil when there is
+// no file, and returns the new one, nil to delete the file. It may run more than
+// once: if somebody else changed the file in between, it runs again on their
+// version. What was displaced is kept for a day, like files that Replace displaced.
+func (d *Dir) EditShared(s Shared, edit func(old []byte) ([]byte, error)) error {
+	dir, name, err := d.openShared(s)
 	if err != nil {
 		return err
 	}
-	for _, f := range e.kept {
-		_ = os.Remove(f)
+	defer func() { _ = dir.Close() }()
+	base, mode, err := d.sharedContent(dir, name)
+	if err != nil {
+		return err
 	}
-	return nil
+	// Most of the time there is nothing to do.
+	want, err := edit(base)
+	if err != nil {
+		return err
+	}
+	d.forgetShared()
+	if same(want, base) {
+		return nil
+	}
+
+	stage, err := d.openStage(true)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stage.Close() }()
+	e := &sharedEdit{d: d, dir: dir, stage: stage, name: name, edit: edit, base: base, mode: mode}
+	for range sharedTries {
+		done, err := e.try()
+		if errors.Is(err, unix.EXDEV) {
+			return fmt.Errorf("%s: %w", filepath.Join(dir.Name(), name), ErrOtherDisk)
+		}
+		if err != nil {
+			return err
+		}
+		if done {
+			return e.keep()
+		}
+	}
+	return e.giveUp()
 }
 
 type sharedEdit struct {
-	path, stage string
-	edit        func([]byte) ([]byte, error)
-	// put is what this edit last put at path, valid once placed is set.
+	d          *Dir
+	dir, stage *os.File
+	name       string
+	edit       func([]byte) ([]byte, error)
+
+	base []byte // the version by others that the edit starts from
+	mode os.FileMode
+	// put is what this edit last put there, valid once placed is set.
 	placed bool
 	put    []byte
-	theirs []byte   // a version by somebody else that put displaced
-	kept   []string // files holding such versions, removed at the end
+	from   string            // the displaced file that held base
+	kept   map[string][]byte // displaced files, with the content that was dealt with
 }
 
-// try makes one attempt. It returns false when it has to run again.
+// try makes one attempt. It returns false when it has to look again.
 func (e *sharedEdit) try() (bool, error) {
-	base, expect, mode := e.theirs, e.put, os.FileMode(0o644)
-	if !e.placed {
-		var err error
-		if base, mode, err = readShared(e.path); err != nil {
-			return false, err
+	expect := e.base
+	if e.placed {
+		expect = e.put
+		if e.from != "" {
+			// Its writer may still have it open and add more.
+			now, _, err := e.d.sharedContent(e.stage, e.from)
+			if err != nil {
+				return false, err
+			}
+			e.base, e.kept[e.from] = now, now
 		}
-		expect = base
-	} else if fi, err := os.Lstat(e.path); err == nil {
-		mode = fi.Mode().Perm()
 	}
-	want, err := e.edit(base)
+	want, err := e.edit(e.base)
 	if err != nil {
 		return false, err
 	}
@@ -79,113 +154,163 @@ func (e *sharedEdit) try() (bool, error) {
 		return true, nil
 	}
 
-	staged := ""
-	if want != nil {
-		if staged, err = stageShared(e.stage, want, mode); err != nil {
-			return false, err
+	displaced, err := e.place(want, expect != nil)
+	if errors.Is(err, unix.EEXIST) || errors.Is(err, unix.ENOENT) {
+		// Created or deleted by somebody else.
+		if e.placed {
+			return false, e.giveUp()
 		}
-	}
-	beforeSharedSwap()
-	displaced, err := placeShared(e.path, e.stage, staged, expect != nil)
-	if err != nil {
-		if staged != "" {
-			_ = os.Remove(staged)
-		}
-		if errors.Is(err, unix.EEXIST) || errors.Is(err, unix.ENOENT) {
-			// Created or deleted by somebody else. What they displaced is kept.
-			if e.placed {
-				return false, e.giveUp()
-			}
-			return false, nil
-		}
-		return false, fmt.Errorf("changing %s: %w", e.path, err)
-	}
-	if err := flushFolder(filepath.Dir(e.path)); err != nil {
+		e.base, e.mode, err = e.d.sharedContent(e.dir, e.name)
 		return false, err
 	}
+	if err != nil {
+		return false, err
+	}
+	first := !e.placed
+	e.placed, e.put = true, want
 	if displaced == "" {
 		return true, nil
 	}
-	got, _, err := readShared(displaced)
+	got, _, err := e.d.sharedContent(e.stage, displaced)
 	if err != nil {
-		return false, fmt.Errorf("%s was replaced by something else, now at %s: %w", e.path, displaced, err)
+		return false, fmt.Errorf("%s was replaced by something else, now in %s: %w", e.name, e.stage.Name(), err)
 	}
-	e.kept = append(e.kept, displaced)
-	if same(got, expect) {
-		return true, nil
+	if e.kept == nil {
+		e.kept = map[string][]byte{}
 	}
-	if e.placed {
+	e.kept[displaced] = got
+	if first {
+		e.from = displaced
+		return false, nil
+	}
+	if !same(got, expect) {
 		return false, e.giveUp()
 	}
-	e.placed, e.put, e.theirs = true, want, got
 	return false, nil
 }
 
+// place puts want in the shared file's place, or only takes that away when want is
+// nil. It returns the name under which the file that was there is now staged.
+func (e *sharedEdit) place(want []byte, exists bool) (displaced string, err error) {
+	staged := e.d.sharedName(want)
+	if want != nil {
+		f, err := writeNew(e.stage, staged, want)
+		if err != nil {
+			return "", err
+		}
+		err = errors.Join(f.Chmod(e.mode), flush(f), f.Close())
+		if err != nil {
+			return "", errors.Join(err, e.unstage(staged))
+		}
+	}
+	if err := e.d.step("shared"); err != nil {
+		return "", err
+	}
+	stage, dir := int(e.stage.Fd()), int(e.dir.Fd())
+	switch {
+	case !exists:
+		err = moveNew(stage, staged, dir, e.name)
+	case want != nil:
+		displaced, err = staged, e.d.exchange(stage, staged, dir, e.name)
+	default:
+		displaced, err = staged, moveNew(dir, e.name, stage, staged)
+	}
+	if err != nil {
+		if want != nil {
+			err = errors.Join(err, e.unstage(staged))
+		}
+		return "", fmt.Errorf("changing %s: %w", filepath.Join(e.dir.Name(), e.name), err)
+	}
+	return displaced, errors.Join(flushFolder(e.dir), flushFolder(e.stage))
+}
+
+func (e *sharedEdit) unstage(name string) error {
+	if err := unix.Unlinkat(int(e.stage.Fd()), name, 0); err != nil {
+		return fmt.Errorf("removing %s: %w", name, err)
+	}
+	return nil
+}
+
+// keep gives the displaced files the names under which forgetShared finds them.
+func (e *sharedEdit) keep() error {
+	for name, content := range e.kept {
+		if err := moveNew(int(e.stage.Fd()), name, int(e.stage.Fd()), e.d.sharedName(content)); err != nil {
+			return fmt.Errorf("keeping the old %s: %w", e.name, err)
+		}
+	}
+	return nil
+}
+
 func (e *sharedEdit) giveUp() error {
-	return fmt.Errorf("another program keeps changing %s; its other versions are in %s", e.path, e.stage)
+	return fmt.Errorf("another program keeps changing %s; its other versions are in %s",
+		filepath.Join(e.dir.Name(), e.name), e.stage.Name())
 }
 
 func same(a, b []byte) bool { return (a == nil) == (b == nil) && bytes.Equal(a, b) }
 
-// readShared returns a file's content, nil when it is missing, and its mode.
-func readShared(path string) ([]byte, os.FileMode, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+const (
+	sharedPrefix = "shared-"
+	sharedTime   = "20060102T150405Z"
+)
+
+// sharedName returns a name for a staged file that says when it was made and what it
+// holds. A file with other content than its name says was changed after that.
+func (d *Dir) sharedName(content []byte) string {
+	sum := sha256.Sum256(content)
+	return sharedPrefix + strings.Join([]string{d.now().UTC().Format(sharedTime), hex.EncodeToString(sum[:]), randomID()}, "-")
+}
+
+// ChangedCopies returns the displaced copies of shared files that somebody wrote to
+// after they were displaced. aimd never deletes those.
+func (d *Dir) ChangedCopies() ([]string, error) {
+	stage, err := d.openStage(false)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, 0o644, nil
-	}
-	if errors.Is(err, unix.ELOOP) {
-		return nil, 0, fmt.Errorf("%s is a symlink; aimd does not change it", path)
+		return nil, nil
 	}
 	if err != nil {
-		return nil, 0, fmt.Errorf("opening %s: %w", path, err)
+		return nil, err
 	}
-	defer func() { _ = f.Close() }()
-	fi, err := f.Stat()
+	defer func() { _ = stage.Close() }()
+	names, err := stage.Readdirnames(-1)
 	if err != nil {
-		return nil, 0, fmt.Errorf("checking %s: %w", path, err)
+		return nil, fmt.Errorf("reading %s: %w", stage.Name(), err)
 	}
-	if !fi.Mode().IsRegular() {
-		return nil, 0, fmt.Errorf("%s: %w", path, ErrNotFile)
+	var changed []string
+	for _, name := range names {
+		if _, is, ok := sharedParts(name); ok {
+			if c, err := d.readIn(stage, name, SizeLimit); err != nil || !is(c) {
+				changed = append(changed, filepath.Join(stage.Name(), name))
+			}
+		}
 	}
-	var buf bytes.Buffer
-	if _, err := buf.ReadFrom(f); err != nil {
-		return nil, 0, fmt.Errorf("reading %s: %w", path, err)
-	}
-	return append([]byte{}, buf.Bytes()...), fi.Mode().Perm(), nil
+	return changed, nil
 }
 
-func stageShared(stage string, b []byte, mode os.FileMode) (string, error) {
-	f, err := os.CreateTemp(stage, "shared-*")
+// forgetShared deletes displaced copies that are a day old and did not change.
+func (d *Dir) forgetShared() {
+	stage, err := d.openStage(false)
 	if err != nil {
-		return "", fmt.Errorf("preparing the change: %w", err)
+		return // nothing there; a real problem shows up when it is needed
 	}
-	_, err = f.Write(b)
-	if err = errors.Join(err, f.Chmod(mode), f.Sync(), f.Close()); err != nil {
-		_ = os.Remove(f.Name())
-		return "", fmt.Errorf("preparing the change: %w", err)
-	}
-	return f.Name(), nil
-}
-
-// placeShared puts staged at path, or only takes path away when staged is "". It
-// returns where the file that was there is now.
-func placeShared(path, stage, staged string, exists bool) (displaced string, err error) {
-	switch {
-	case !exists:
-		return "", moveNew(unix.AT_FDCWD, staged, unix.AT_FDCWD, path)
-	case staged != "":
-		return staged, exchange(unix.AT_FDCWD, staged, unix.AT_FDCWD, path)
-	default:
-		away := filepath.Join(stage, "shared-old-"+randomID())
-		return away, moveNew(unix.AT_FDCWD, path, unix.AT_FDCWD, away)
+	defer func() { _ = stage.Close() }()
+	names, _ := stage.Readdirnames(-1)
+	for _, name := range names {
+		if at, is, ok := sharedParts(name); ok && d.now().Sub(at) >= keepFor {
+			_ = d.drop(stage, name, is) // stays if it changed: see ChangedCopies
+		}
 	}
 }
 
-func flushFolder(path string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return fmt.Errorf("opening %s: %w", path, err)
+func sharedParts(name string) (at time.Time, is func(Content) bool, ok bool) {
+	rest, ok := strings.CutPrefix(name, sharedPrefix)
+	parts := strings.Split(rest, "-")
+	if !ok || len(parts) != 3 {
+		return at, nil, false
 	}
-	defer func() { _ = f.Close() }()
-	return flush(f)
+	at, err := time.Parse(sharedTime, parts[0])
+	is = func(c Content) bool {
+		sum := sha256.Sum256(c.Bytes)
+		return hex.EncodeToString(sum[:]) == parts[1]
+	}
+	return at, is, err == nil
 }

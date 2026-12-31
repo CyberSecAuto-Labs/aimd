@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -184,5 +185,54 @@ func TestStillThere(t *testing.T) {
 	}
 	if _, err := projfs.Open(filepath.Join(root, "nope"), ""); err == nil {
 		t.Error("Open of a missing folder succeeded")
+	}
+}
+
+func TestSpelling(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.write("Notes/cafe\u0301/A.md", "", 0o644)
+	spelled := map[string]string{"Notes": "Notes", "Notes/cafe\u0301/A.md": "Notes/cafe\u0301/A.md"}
+	if runtime.GOOS == "darwin" {
+		spelled["notes"] = "Notes"
+		spelled["NOTES/caf\u00c9/a.md"] = "Notes/cafe\u0301/A.md"
+	}
+	for rel, want := range spelled {
+		if got, err := f.dir.Spelling(rel); err != nil || got != want {
+			t.Errorf("Spelling(%q) = %q, %v; want %q", rel, got, err, want)
+		}
+	}
+	for _, rel := range []string{"missing", "Notes/missing", "missing/a", "Notes/cafe\u0301/A.md/x"} {
+		if got, err := f.dir.Spelling(rel); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("Spelling(%q) = %q, %v; want ErrNotExist", rel, got, err)
+		}
+	}
+}
+
+func TestFold(t *testing.T) {
+	t.Parallel()
+	for _, same := range [][2]string{{"A.md", "a.md"}, {"caf\u00e9", "CAFE\u0301"}, {"σ", "ς"}, {"s", "ſ"}, {"ß", "ss"}} {
+		if projfs.Fold(same[0]) != projfs.Fold(same[1]) {
+			t.Errorf("Fold tells %q and %q apart", same[0], same[1])
+		}
+	}
+	for _, differ := range [][2]string{{"a", "b"}, {"i", "İ"}, {"e", "é"}} {
+		if projfs.Fold(differ[0]) == projfs.Fold(differ[1]) {
+			t.Errorf("Fold takes %q and %q for one name", differ[0], differ[1])
+		}
+	}
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	// The same questions, answered by the disk.
+	for _, pair := range [][2]string{{"caf\u00e9", "CAFE\u0301"}, {"σ", "ς"}, {"s", "ſ"}, {"ß", "ss"}, {"i", "İ"}, {"e", "é"}} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, pair[0]), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := os.Lstat(filepath.Join(dir, pair[1]))
+		if (err == nil) != (projfs.Fold(pair[0]) == projfs.Fold(pair[1])) {
+			t.Errorf("the disk and Fold disagree about %q and %q: %v", pair[0], pair[1], err)
+		}
 	}
 }
