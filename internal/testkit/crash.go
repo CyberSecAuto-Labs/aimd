@@ -153,3 +153,13 @@ func HoldLock(t testing.TB, storeDir string) {
 	}
 	t.Cleanup(func() { _ = h.Release() })
 }
+
+// HoldWatch makes it look as if `aimd watch` were running.
+func HoldWatch(t testing.TB, storeDir string) {
+	t.Helper()
+	held, err := lock.AcquireWatchPresence(storeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = held.Release() })
+}
