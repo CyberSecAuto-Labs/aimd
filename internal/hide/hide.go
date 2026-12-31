@@ -50,41 +50,55 @@ func (e *VisibleError) Error() string {
 		strings.Join(e.Paths, ", "))
 }
 
-// Apply writes the rules to .git/info/exclude and .ignore. It asks Git whether
+// Apply does FromGit, then Searchable.
+func Apply(d *projfs.Dir, r Rules) (Warnings, error) {
+	hidden := FromGit(d, r)
+	var visible *VisibleError
+	if hidden != nil && (!errors.As(hidden, &visible) || !r.Partial) {
+		return nil, hidden
+	}
+	warnings, err := Searchable(d, r)
+	return warnings, errors.Join(hidden, err)
+}
+
+// FromGit hides the tracked paths through .git/info/exclude. It asks Git whether
 // every path is really hidden, including files that do not exist yet, and returns a
 // VisibleError if one is not. Nothing that was hidden and is still tracked becomes
 // visible on the way.
-func Apply(d *projfs.Dir, r Rules) (Warnings, error) {
+func FromGit(d *projfs.Dir, r Rules) error {
 	for _, t := range r.Tracked {
 		if err := CheckName(t.Path); err != nil {
-			return nil, err
+			return err
 		}
 	}
+	if !d.InGit() {
+		return nil
+	}
+	ours, err := ownsSearchFile(d)
+	if err != nil {
+		return err
+	}
+	return errors.Join(hideFromGit(d, r, ours), d.StillThere())
+}
+
+// Searchable lists the tracked paths in the root .ignore, so that search finds them
+// although Git ignores them. FromGit comes first, so that .ignore itself is hidden.
+func Searchable(d *projfs.Dir, r Rules) (Warnings, error) {
 	ours, err := ownsSearchFile(d)
 	if err != nil {
 		return nil, err
 	}
-	warnings, err := apply(d, r, ours)
+	warnings, err := makeSearchable(d, r, ours)
 	if errors.Is(err, errForeign) {
-		// The project got its own .ignore since we looked. It must not stay hidden.
-		warnings, err = apply(d, r, false)
+		ours, warnings, err = false, Warnings{foreign}, nil
+	}
+	if !ours && d.InGit() && err == nil {
+		// The project may have got its own .ignore only now. Git must see that one.
+		_, err = edit(d, projfs.Exclude, func(old []string) []string {
+			return slices.DeleteFunc(slices.Clone(old), func(e string) bool { return e == "/"+searchFile })
+		})
 	}
 	return warnings, errors.Join(err, d.StillThere())
-}
-
-func apply(d *projfs.Dir, r Rules, ours bool) (Warnings, error) {
-	var visible *VisibleError
-	if d.InGit() {
-		err := hideFromGit(d, r, ours)
-		if err != nil && (!errors.As(err, &visible) || !r.Partial) {
-			return nil, err
-		}
-	}
-	warnings, err := makeSearchable(d, r, ours)
-	if err == nil && visible != nil {
-		err = visible
-	}
-	return warnings, err
 }
 
 func makeSearchable(d *projfs.Dir, r Rules, ours bool) (Warnings, error) {
