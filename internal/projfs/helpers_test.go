@@ -39,6 +39,7 @@ func setup(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	f.dir = open(t, f.root, gitDir)
+	f.dir.Now = func() time.Time { return replacedAt }
 	return f
 }
 
