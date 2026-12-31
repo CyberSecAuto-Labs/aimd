@@ -28,6 +28,7 @@ var (
 	ErrOtherAddress  = errors.New("the store already belongs to another address")
 	ErrUnfinishedGit = errors.New("the store has an unfinished git operation; finish or abort it there first")
 	ErrNotOnMain     = errors.New("the store is not on its main branch")
+	ErrStoreChanged  = errors.New("the store was changed by something else meanwhile; try again")
 	ErrNothingSaved  = errors.New("nothing is saved for this project")
 
 	errNoInfo = errors.New("it has files but no " + infoName)
@@ -254,11 +255,17 @@ func (s *Store) Check() error {
 // the one it is given. The user's own settings for all repositories still apply:
 // rewriting https to ssh there is common, and deliberate.
 func (s *Store) checkAddress() error {
-	out, err := s.git("config", "--local", "--includes", "-z", "--name-only", "--list")
+	out, err := s.git("config", "--includes", "--show-scope", "-z", "--name-only", "--list")
 	if err != nil {
 		return err
 	}
-	for _, name := range strings.Split(string(out), "\x00") {
+	// Pairs of where a setting comes from and its name.
+	fields := strings.Split(string(out), "\x00")
+	for ; len(fields) >= 2; fields = fields[2:] {
+		from, name := fields[0], fields[1]
+		if from != "local" && from != "worktree" {
+			continue
+		}
 		if strings.HasPrefix(name, "url.") || strings.HasPrefix(name, "remote."+s.address+".") {
 			return fmt.Errorf("the store's git settings redirect its address (%s); remove that setting first", redact.Text(name))
 		}
