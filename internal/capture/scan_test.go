@@ -66,7 +66,7 @@ func TestSkippedItems(t *testing.T) {
 	r := p.save(ask)
 	wantAsked(t, ask)
 	wantReasons(t, "Skipped", r.Skipped, reasons{"n/link": capture.Link, "n/link2": capture.Link, "n/pipe": capture.Special})
-	p.want(r.Files, "n/a", "n/outer", "n/link", "n/link2/x")
+	p.want(r.Files, "n/a", "n/outer", "n/link", "n/link2/x", "n/out/x", "n/out/deep/y")
 	if len(r.Deleted) != 0 {
 		t.Errorf("deleted = %q", r.Deleted)
 	}

@@ -1,72 +1,104 @@
 package capture
 
 import (
+	"errors"
+	"io/fs"
 	"maps"
-	"runtime"
+	"path"
 	"slices"
-	"strings"
-
-	"golang.org/x/text/unicode/norm"
 
 	"github.com/CyberSecAuto-Labs/aimd/internal/history"
+	"github.com/CyberSecAuto-Labs/aimd/internal/projfs"
 )
 
-// foldsNames says that the system usually treats "A.md" and "a.md" as one file.
-const foldsNames = runtime.GOOS == "darwin"
-
-// fold returns the form in which macOS compares names: without case, and with
-// accents composed.
-func fold(p string) string { return norm.NFC.String(strings.ToLower(norm.NFC.String(p))) }
-
-// collide marks files that macOS could not keep apart, and returns the saved paths
-// that only changed their spelling, such as readme.md to README.md.
-func (s *scan) collide(l listing) (respelled map[string]bool) {
-	onDisk, saved := map[string][]string{}, map[string][]string{}
+// collide marks files that macOS could not keep apart. It returns the saved files
+// that only changed their spelling, such as readme.md to README.md, with their new
+// one.
+func (s *scan) collide(l listing) (respelled map[string]string) {
+	onDisk := map[string][]string{}
 	for _, f := range l.files {
-		onDisk[fold(f)] = append(onDisk[fold(f)], f)
+		onDisk[projfs.Fold(f)] = append(onDisk[projfs.Fold(f)], f)
 	}
-	for p := range s.in.Last {
-		if s.covers(p) && !l.has[p] {
-			saved[fold(p)] = append(saved[fold(p)], p)
-		}
-	}
-	respelled = map[string]bool{}
-	for name, here := range onDisk {
-		gone := saved[name]
-		_, known := s.in.Last[here[0]]
-		switch {
-		case len(here) > 1:
-		case !foldsNames || len(gone) == 0:
-			continue
-		case !known:
-			for _, p := range gone {
-				respelled[p] = true
+	for _, names := range onDisk {
+		if len(names) > 1 {
+			for _, p := range names {
+				s.skipped[p] = BadName
 			}
+		}
+	}
+
+	before := map[string][]string{} // by the present spelling
+	for p := range s.in.Last {
+		if !s.covers(p) || l.has[p] {
 			continue
 		}
-		for _, p := range slices.Concat(here, gone) {
+		// The disk knows best which names it takes for the same.
+		if now, err := s.in.Dir.Spelling(p); err == nil && l.has[now] {
+			before[now] = append(before[now], p)
+		}
+	}
+	respelled = map[string]string{}
+	for now, old := range before {
+		if _, known := s.in.Last[now]; !known && len(old) == 1 {
+			respelled[old[0]] = now
+			continue
+		}
+		s.skipped[now] = BadName
+		for _, p := range old {
 			s.skipped[p] = BadName
 		}
 	}
 	return respelled
 }
 
-// deletions decides about saved files that are no longer there. It returns those
-// to keep because somebody has to confirm that they were deleted.
-func (s *scan) deletions(gone []string, files history.Tree, l listing) (keep []string) {
-	// A new file with the same content explains one that is gone.
-	fresh := map[history.BlobID]int{}
-	for p, f := range files {
-		if _, known := s.in.Last[p]; !known {
-			fresh[f.Blob]++
+// missing returns the saved files that are gone. back means that one of the files
+// not in the listing is there after all.
+func (s *scan) missing(l listing, respelled map[string]string) (gone []string, back bool) {
+	for p := range s.in.Last {
+		if _, ok := respelled[p]; ok || l.has[p] || !s.covers(p) || insideIgnorable(p) {
+			continue
+		}
+		now, err := s.locate(p)
+		switch {
+		case s.blocked(p) || s.blocked(now):
+		case errors.Is(err, fs.ErrNotExist):
+			gone = append(gone, p)
+		case err != nil:
+			s.held[p] = Unreadable
+		default:
+			gone, back = append(gone, p), true
 		}
 	}
+	slices.Sort(gone)
+	return gone, back
+}
+
+// locate returns the present spelling of p. If p cannot be found, that is so for the
+// folders above it that can, and the error says why.
+func (s *scan) locate(p string) (string, error) {
+	now, err := s.in.Dir.Spelling(p)
+	if err == nil {
+		return now, nil
+	}
+	rest := path.Base(p)
+	for dir := path.Dir(p); dir != "."; dir = path.Dir(dir) {
+		if now, dirErr := s.in.Dir.Spelling(dir); dirErr == nil {
+			return now + "/" + rest, err //nolint:wrapcheck // only compared
+		}
+		rest = path.Base(dir) + "/" + rest
+	}
+	return p, err //nolint:wrapcheck // only compared
+}
+
+// deletions decides about saved files that are no longer there. It returns those to
+// keep because somebody has to confirm that they were deleted. fresh counts the new
+// files: one with the same content explains one that is gone.
+func (s *scan) deletions(gone []string, fresh map[history.File]int, l listing) (keep []string) {
 	question := map[string]bool{}
 	missing := 0
 	for _, p := range gone {
-		blob := s.in.Last[p].Blob
-		if fresh[blob] > 0 {
-			fresh[blob]--
+		if f := s.in.Last[p]; fresh[f] > 0 {
+			fresh[f]--
 			continue
 		}
 		missing++

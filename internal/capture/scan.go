@@ -85,35 +85,16 @@ type Result struct {
 // or deleted while it ran.
 const maxRestarts = 3
 
-type scan struct {
-	in      Input
-	held    map[string]Reason
-	skipped map[string]Reason
-	folders map[string]bool // that held saved files
-	// replies holds this scan's answers, also when it starts again.
-	replies map[string]reply
-}
-
-type reply struct {
-	block          string
-	save, answered bool
-}
-
 // Scan compares the project with the last save. Every file is read once, and the
 // bytes that were read are the ones that were checked and stored.
 func Scan(in Input) (Result, error) {
-	s := &scan{in: in, replies: map[string]reply{}, folders: map[string]bool{}}
-	for p := range in.Last {
-		for dir := path.Dir(p); dir != "."; dir = path.Dir(dir) {
-			s.folders[dir] = true
-		}
-	}
+	s := newScan(in)
 	for try := 0; ; try++ {
-		s.held, s.skipped = map[string]Reason{}, map[string]Reason{}
 		before, err := s.list()
 		if err != nil {
 			return Result{}, err
 		}
+		s.held, s.skipped, s.waiting = maps.Clone(before.held), maps.Clone(before.skipped), nil
 		respelled := s.collide(before)
 		files, err := s.read(before)
 		if err != nil {
@@ -121,15 +102,61 @@ func Scan(in Input) (Result, error) {
 		}
 		// Look again: a file moved from a folder not yet listed to one already
 		// listed was in neither, and would look deleted.
-		after, err := s.relist()
+		after, err := s.list()
 		if err != nil {
 			return Result{}, err
 		}
-		settled := before.same(after)
-		if settled || try == maxRestarts {
-			return s.result(files, before, respelled, settled), nil
+		gone, back := s.missing(before, respelled)
+		settled := before.same(after) && !back
+		if !settled && try < maxRestarts {
+			continue
+		}
+		// Only now, so that nobody is asked about files of an abandoned try.
+		if err := s.askSecrets(files); err != nil {
+			return Result{}, err
+		}
+		return s.result(files, before, respelled, gone, settled), nil
+	}
+}
+
+type scan struct {
+	in      Input
+	held    map[string]Reason
+	skipped map[string]Reason
+	waiting []secret // likely secrets without an answer yet
+
+	// Saved files, and the folders that held them, by their folded name.
+	savedFiles, savedFolders map[string][]string
+}
+
+// secret is a file that is only stored once the user said so.
+type secret struct {
+	path, block string
+	content     projfs.Content
+}
+
+func newScan(in Input) *scan {
+	s := &scan{in: in, savedFiles: map[string][]string{}, savedFolders: map[string][]string{}}
+	seen := map[string]bool{}
+	for p := range in.Last {
+		s.savedFiles[projfs.Fold(p)] = append(s.savedFiles[projfs.Fold(p)], p)
+		for dir := path.Dir(p); dir != "." && !seen[dir]; dir = path.Dir(dir) {
+			seen[dir] = true
+			s.savedFolders[projfs.Fold(dir)] = append(s.savedFolders[projfs.Fold(dir)], dir)
 		}
 	}
+	return s
+}
+
+// was reports whether p, or on macOS the same name in another spelling, is in saved.
+func (s *scan) was(saved map[string][]string, p string) bool {
+	return slices.ContainsFunc(saved[projfs.Fold(p)], func(old string) bool {
+		if old == p {
+			return true
+		}
+		now, err := s.in.Dir.Spelling(old)
+		return err == nil && now == p
+	})
 }
 
 // found is one thing in a tracked path.
@@ -139,25 +166,21 @@ type found struct {
 	kind   projfs.Kind
 }
 
+// listing is what the tracked paths contained at one time.
 type listing struct {
-	entries []found
-	files   []string // ordinary files to read, in order
-	size    map[string]int64
-	has     map[string]bool // files, as a set
+	entries       []found
+	files         []string // ordinary files to read, in order
+	size          map[string]int64
+	has           map[string]bool // files, as a set
+	held, skipped map[string]Reason
 }
 
-func (l listing) same(other listing) bool { return slices.Equal(l.entries, other.entries) }
-
-// relist lists again without changing what was held or skipped.
-func (s *scan) relist() (listing, error) {
-	held, skipped := s.held, s.skipped
-	defer func() { s.held, s.skipped = held, skipped }()
-	s.held, s.skipped = map[string]Reason{}, map[string]Reason{}
-	return s.list()
+func (l listing) same(other listing) bool {
+	return slices.Equal(l.entries, other.entries) && maps.Equal(l.held, other.held) && maps.Equal(l.skipped, other.skipped)
 }
 
 func (s *scan) list() (listing, error) {
-	l := listing{size: map[string]int64{}, has: map[string]bool{}}
+	l := listing{size: map[string]int64{}, has: map[string]bool{}, held: map[string]Reason{}, skipped: map[string]Reason{}}
 	for _, t := range s.in.Info.Tracked {
 		if err := s.listOne(&l, t); err != nil {
 			return l, err
@@ -172,19 +195,22 @@ func (s *scan) list() (listing, error) {
 }
 
 func (s *scan) listOne(l *listing, t history.Tracked) error {
-	entries, unreadable, err := s.in.Dir.List(t.Path, func(e projfs.Entry) bool { return s.enter(e, t) })
+	if outer := s.checkoutAbove(t.Path); outer != "" {
+		l.skipped[outer] = NestedRepo
+		return nil
+	}
+	entries, unreadable, err := s.in.Dir.List(t.Path, func(e projfs.Entry) bool { return s.enter(l, e, t) })
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil
 	case errors.Is(err, projfs.ErrNotFolder):
-		s.held[t.Path] = KindChanged
+		l.held[t.Path] = KindChanged
 		return nil
 	case err != nil:
 		return fmt.Errorf("listing %s: %w", t.Path, err)
 	}
 	for _, p := range unreadable {
-		s.held[p] = Unreadable
-		l.entries = append(l.entries, found{path: p})
+		l.held[p] = Unreadable
 	}
 	for _, e := range entries {
 		if s.excepted(e.Path) || (e.Path != t.Path && ignorable(e.Path)) {
@@ -196,9 +222,9 @@ func (s *scan) listOne(l *listing, t history.Tracked) error {
 		}
 		if reason, held, ok := s.problem(e, t); ok {
 			if held {
-				s.held[e.Path] = reason
+				l.held[e.Path] = reason
 			} else {
-				s.skipped[e.Path] = reason
+				l.skipped[e.Path] = reason
 			}
 			continue
 		}
@@ -207,6 +233,18 @@ func (s *scan) listOne(l *listing, t history.Tracked) error {
 		l.size[e.Path] = e.Size
 	}
 	return nil
+}
+
+// checkoutAbove returns the folder above a tracked path that has become a Git
+// checkout of its own, or "". What is inside belongs to that project now.
+func (s *scan) checkoutAbove(p string) string {
+	outer := ""
+	for dir := path.Dir(p); dir != "."; dir = path.Dir(dir) {
+		if is, err := s.in.Dir.IsCheckout(dir); err == nil && is {
+			outer = dir
+		}
+	}
+	return outer
 }
 
 // problem returns why something that is not a folder cannot be saved.
@@ -218,23 +256,23 @@ func (s *scan) problem(e projfs.Entry, t history.Tracked) (r Reason, held, ok bo
 		return Link, false, true
 	case e.Kind != projfs.File:
 		return Special, false, true
-	case (e.Path == t.Path && t.Dir) || s.folders[e.Path]:
+	case (e.Path == t.Path && t.Dir) || s.was(s.savedFolders, e.Path):
 		return KindChanged, true, true
 	}
 	return 0, false, false
 }
 
 // enter decides whether to look inside a folder, and notes why not.
-func (s *scan) enter(e projfs.Entry, t history.Tracked) bool {
+func (s *scan) enter(l *listing, e projfs.Entry, t history.Tracked) bool {
 	if s.excepted(e.Path) || (e.Path != t.Path && ignorable(e.Path)) {
 		return false
 	}
 	if history.CheckPath(e.Path) != nil {
-		s.skipped[e.Path] = BadName
+		l.skipped[e.Path] = BadName
 		return false
 	}
-	if _, wasFile := s.in.Last[e.Path]; wasFile || (e.Path == t.Path && !t.Dir) {
-		s.held[e.Path] = KindChanged
+	if (e.Path == t.Path && !t.Dir) || s.was(s.savedFiles, e.Path) {
+		l.held[e.Path] = KindChanged
 		return false
 	}
 	checkout, err := s.in.Dir.IsCheckout(e.Path)
@@ -242,7 +280,7 @@ func (s *scan) enter(e projfs.Entry, t history.Tracked) bool {
 		return true // List will find out that it is unreadable
 	}
 	if checkout {
-		s.skipped[e.Path] = NestedRepo
+		l.skipped[e.Path] = NestedRepo
 		return false
 	}
 	return true
@@ -267,7 +305,8 @@ func insideIgnorable(p string) bool {
 	return false
 }
 
-// read stores the listed files, one at a time, and asks about likely secrets.
+// read stores the listed files, one at a time. Likely secrets without an answer are
+// not stored but kept in waiting.
 func (s *scan) read(l listing) (history.Tree, error) {
 	files := history.Tree{}
 	for _, p := range l.files {
@@ -290,70 +329,89 @@ func (s *scan) read(l listing) (history.Tree, error) {
 			s.held[p] = Unreadable
 			continue
 		}
-		if !s.allowed(p, c.Bytes) {
-			continue
+		if likely, block := Secret(p, c.Bytes); likely {
+			a, known := s.in.Answers[p]
+			if !known || (block != "" && a.KeyBlock != block) {
+				s.waiting = append(s.waiting, secret{path: p, block: block, content: c})
+				continue
+			}
+			if !a.Save {
+				s.skipped[p] = Refused
+				continue
+			}
 		}
-		id, err := s.in.Write(c.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("storing %s: %w", p, err)
+		if err := s.store(files, p, c); err != nil {
+			return nil, err
 		}
-		files[p] = history.File{Blob: id, Exec: c.Exec}
 	}
 	return files, nil
 }
 
-func (s *scan) isSkipped(p string) bool { _, ok := s.skipped[p]; return ok }
-
-// allowed reports whether a file may be saved, and asks if it looks like a secret.
-func (s *scan) allowed(p string, b []byte) bool {
-	likely, block := Secret(p, b)
-	if !likely {
-		return true
+func (s *scan) store(files history.Tree, p string, c projfs.Content) error {
+	id, err := s.in.Write(c.Bytes)
+	if err != nil {
+		return fmt.Errorf("storing %s: %w", p, err)
 	}
-	save, answered := false, false
-	if a, ok := s.in.Answers[p]; ok && (block == "" || a.KeyBlock == block) {
-		save, answered = a.Save, true
-	} else if r, ok := s.replies[p]; ok && r.block == block {
-		save, answered = r.save, r.answered
-	} else {
-		if s.in.Ask != nil {
-			save, answered = s.in.Ask.Secret(p)
-		}
-		s.replies[p] = reply{block: block, save: save, answered: answered}
-	}
-	switch {
-	case !answered:
-		s.held[p] = LikelySecret
-	case !save:
-		s.skipped[p] = Refused
-	}
-	return answered && save
+	files[p] = history.File{Blob: id, Exec: c.Exec}
+	return nil
 }
 
-func (s *scan) result(files history.Tree, l listing, respelled map[string]bool, settled bool) Result {
-	fresh := maps.Clone(files)
-	var gone []string
-	for p, f := range s.in.Last {
-		if _, ok := files[p]; ok || !s.covers(p) {
-			continue
+// askSecrets asks about the waiting files and stores those that may be saved. What
+// stays in waiting has an answer.
+func (s *scan) askSecrets(files history.Tree) error {
+	var answered []secret
+	for _, w := range s.waiting {
+		save, ok := false, false
+		if s.in.Ask != nil {
+			save, ok = s.in.Ask.Secret(w.path)
 		}
 		switch {
-		case s.blocked(p) || insideIgnorable(p):
-			files[p] = f
-		case !settled:
-			files[p] = f
-			s.held[p] = Changing
-		case !respelled[p]:
-			gone = append(gone, p)
+		case !ok:
+			s.held[w.path] = LikelySecret
+			continue
+		case !save:
+			s.skipped[w.path] = Refused
+		default:
+			if err := s.store(files, w.path, w.content); err != nil {
+				return err
+			}
+		}
+		answered = append(answered, w)
+	}
+	s.waiting = answered
+	return nil
+}
+
+func (s *scan) result(files history.Tree, l listing, respelled map[string]string, gone []string, settled bool) Result {
+	r := Result{Files: files, Held: s.held, Skipped: s.skipped, Answers: s.answers(files, l, settled)}
+	fresh := map[history.File]int{}
+	for p, f := range files {
+		if _, known := s.in.Last[p]; !known {
+			fresh[f]++
 		}
 	}
-	slices.Sort(gone)
-	for _, p := range s.deletions(gone, fresh, l) {
+	for old, now := range respelled {
+		if f, ok := files[now]; ok {
+			fresh[f]-- // explains only the file that had this name before
+		} else {
+			files[old] = s.in.Last[old] // not saved under its new name
+		}
+	}
+	keep, reason := gone, Changing
+	if settled {
+		keep, reason = s.deletions(gone, fresh, l), Deleted
+	}
+	for _, p := range keep {
 		files[p] = s.in.Last[p]
-		s.held[p] = Deleted
+		s.held[p] = reason
+	}
+	for p, f := range s.in.Last {
+		_, renamed := respelled[p]
+		if _, ok := files[p]; !ok && !renamed && !slices.Contains(gone, p) && s.tracked(p) {
+			files[p] = f // blocked, or untracked inside a tracked folder
+		}
 	}
 
-	r := Result{Files: files, Held: s.held, Skipped: s.skipped, Answers: s.answers(files, l, settled)}
 	for p, f := range files {
 		if old, ok := s.in.Last[p]; !ok {
 			r.New = append(r.New, p)
@@ -362,7 +420,7 @@ func (s *scan) result(files history.Tree, l listing, respelled map[string]bool, 
 		}
 	}
 	for p := range s.in.Last {
-		if _, ok := files[p]; !ok && s.covers(p) {
+		if _, ok := files[p]; !ok && s.tracked(p) {
 			r.Deleted = append(r.Deleted, p)
 		}
 	}
@@ -372,41 +430,49 @@ func (s *scan) result(files history.Tree, l listing, respelled map[string]bool, 
 	return r
 }
 
-// answers returns the answers to remember: the old ones for files that still exist
-// here or in the save, and the new ones.
+// answers returns the answers to remember: the new ones, and the old ones for files
+// that are still there or cannot be looked at.
 func (s *scan) answers(files history.Tree, l listing, settled bool) map[string]home.Answer {
 	known := map[string]home.Answer{}
 	for p, a := range s.in.Answers {
-		_, saved := files[p]
-		if s.covers(p) && (l.has[p] || saved || s.blocked(p) || !settled) {
+		if s.covers(p) && (l.has[p] || s.blocked(path.Dir(p)) || s.held[p] == Unreadable && s.isHeld(p) || !settled) {
 			known[p] = a
 		}
 	}
-	for p, r := range s.replies {
-		if r.answered {
-			known[p] = home.Answer{Save: r.save, KeyBlock: r.block}
-		}
+	for _, w := range s.waiting {
+		_, save := files[w.path]
+		known[w.path] = home.Answer{Save: save, KeyBlock: w.block}
 	}
 	return known
 }
 
+func (s *scan) isSkipped(p string) bool { _, ok := s.skipped[p]; return ok }
+
+func (s *scan) isHeld(p string) bool { _, ok := s.held[p]; return ok }
+
 // blocked reports whether p or a folder above it was held or skipped.
 func (s *scan) blocked(p string) bool {
 	for ; p != "."; p = path.Dir(p) {
-		if _, ok := s.held[p]; ok || s.isSkipped(p) {
+		if s.isHeld(p) || s.isSkipped(p) {
 			return true
 		}
 	}
 	return false
 }
 
-// covers reports whether p belongs to a tracked path and was not untracked.
-func (s *scan) covers(p string) bool {
-	return !s.excepted(p) && slices.ContainsFunc(s.in.Info.Tracked, func(t history.Tracked) bool { return under(p, t.Path) })
+// tracked reports whether p belongs to a tracked path.
+func (s *scan) tracked(p string) bool {
+	return slices.ContainsFunc(s.in.Info.Tracked, func(t history.Tracked) bool { return under(p, t.Path) })
 }
 
+// covers reports whether p belongs to a tracked path and was not untracked.
+func (s *scan) covers(p string) bool { return s.tracked(p) && !s.excepted(p) }
+
 func (s *scan) excepted(p string) bool {
-	return slices.ContainsFunc(s.in.Info.Except, func(e string) bool { return under(p, e) })
+	return slices.ContainsFunc(s.in.Info.Except, func(e string) bool {
+		// In doubt, what the user untracked stays out.
+		return under(p, e) || (projfs.FoldsNames && under(projfs.Fold(p), projfs.Fold(e)))
+	})
 }
 
 // under reports whether p is dir or inside it.

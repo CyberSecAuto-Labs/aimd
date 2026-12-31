@@ -1,6 +1,7 @@
 package capture_test
 
 import (
+	"maps"
 	"slices"
 	"testing"
 
@@ -30,13 +31,16 @@ func TestMissingAndEmptyTrackedFolderAsk(t *testing.T) {
 			p.write("n/a", "m/b")
 			p.save(nil)
 			gone(p)
-			before := len(p.last)
+			before := maps.Clone(p.last)
 			ask := &answers{}
 			r := p.save(ask)
 			wantAsked(t, ask, "deletions n/a")
 			wantReasons(t, "Held", r.Held, reasons{"n/a": capture.Deleted})
-			if len(r.Deleted) != 0 || len(r.Files) < before {
-				t.Errorf("result = %+v", r)
+			wantDeleted(t, r)
+			for path, saved := range before {
+				if r.Files[path] != saved {
+					t.Errorf("the saved copy of %s became %+v, want %+v", path, r.Files[path], saved)
+				}
 			}
 			r = p.save(&answers{deletions: yes()})
 			if !slices.Equal(r.Deleted, []string{"n/a"}) || len(r.Held) != 0 {
