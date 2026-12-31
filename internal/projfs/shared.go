@@ -75,7 +75,8 @@ const sharedTries = 6
 // EditShared changes a shared file. edit gets the current content, nil when there is
 // no file, and returns the new one, nil to delete the file. It may run more than
 // once: if somebody else changed the file in between, it runs again on their
-// version. What was displaced is kept for a day, like files that Replace displaced.
+// version. If it returns an error then, their version goes back to its place first,
+// and EditShared returns the error. What was displaced is kept for a day, like files that Replace displaced.
 func (d *Dir) EditShared(s Shared, edit func(old []byte) ([]byte, error)) error {
 	dir, name, err := d.openShared(s)
 	if err != nil {
@@ -111,7 +112,7 @@ func (d *Dir) EditShared(s Shared, edit func(old []byte) ([]byte, error)) error 
 			return err
 		}
 		if done {
-			return e.keep()
+			return errors.Join(e.refused, e.keep())
 		}
 	}
 	return e.giveUp()
@@ -126,10 +127,11 @@ type sharedEdit struct {
 	base []byte // the version by others that the edit starts from
 	mode os.FileMode
 	// put is what this edit last put there, valid once placed is set.
-	placed bool
-	put    []byte
-	from   string            // the displaced file that held base
-	kept   map[string][]byte // displaced files, with the content that was dealt with
+	placed  bool
+	put     []byte
+	from    string            // the displaced file that held base
+	refused error             // why base must stay as it is
+	kept    map[string][]byte // displaced files, with the content that was dealt with
 }
 
 // try makes one attempt. It returns false when it has to look again.
@@ -147,8 +149,11 @@ func (e *sharedEdit) try() (bool, error) {
 		}
 	}
 	want, err := e.edit(e.base)
-	if err != nil {
+	if err != nil && !e.placed {
 		return false, err
+	}
+	if e.refused = err; err != nil {
+		want = e.base
 	}
 	if same(want, expect) {
 		return true, nil

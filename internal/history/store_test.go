@@ -95,7 +95,7 @@ func TestOpenRefusesOldStore(t *testing.T) {
 		s := newStore(t, remote)
 		save(t, s, key, map[string]string{"a": "1"})
 		oldStore(t, remote)
-		if _, err := s.Push(); !errors.Is(err, history.ErrOldFormat) {
+		if _, err := s.Push(head(t, s)); !errors.Is(err, history.ErrOldFormat) {
 			t.Errorf("Push = %v, want ErrOldFormat", err)
 		}
 		if _, err := history.Open(s.Dir(), remote); !errors.Is(err, history.ErrOldFormat) {

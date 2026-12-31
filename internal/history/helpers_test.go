@@ -42,7 +42,7 @@ func change(t *testing.T, s *history.Store, k string, files map[string]string) h
 	for p := range files {
 		info.Tracked = append(info.Tracked, history.Tracked{Path: p})
 	}
-	return history.Change{Key: k, Info: info, Files: tree(t, s, files), Verb: "save", Machine: "laptop"}
+	return history.Change{Parent: head(t, s), Key: k, Info: info, Files: tree(t, s, files), Verb: "save", Machine: "laptop"}
 }
 
 func save(t *testing.T, s *history.Store, k string, files map[string]string) history.CommitID {
@@ -59,7 +59,7 @@ func save(t *testing.T, s *history.Store, k string, files map[string]string) his
 
 func push(t *testing.T, s *history.Store, want history.PushState) {
 	t.Helper()
-	got, err := s.Push()
+	got, err := s.Push(head(t, s))
 	if err != nil {
 		t.Fatalf("Push: %v", err)
 	}
