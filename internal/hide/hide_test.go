@@ -11,6 +11,7 @@ import (
 
 	"github.com/CyberSecAuto-Labs/aimd/internal/hide"
 	"github.com/CyberSecAuto-Labs/aimd/internal/history"
+	"github.com/CyberSecAuto-Labs/aimd/internal/projfs"
 	"github.com/CyberSecAuto-Labs/aimd/internal/testkit"
 )
 
@@ -56,9 +57,38 @@ func (r *repo) missing(rel string) bool {
 	return errors.Is(err, os.ErrNotExist)
 }
 
+// open opens the project as a newly started aimd would.
+func (r *repo) open() *projfs.Dir {
+	r.t.Helper()
+	git := ""
+	if r.exclude != "" {
+		git = filepath.Dir(filepath.Dir(r.exclude))
+	}
+	d, err := projfs.Open(r.root, git)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.t.Cleanup(func() { _ = d.Close() })
+	return d
+}
+
+func (r *repo) try(rules hide.Rules) (hide.Warnings, error) {
+	r.t.Helper()
+	d := r.open()
+	defer func() { _ = d.Close() }()
+	return hide.Apply(d, rules) //nolint:wrapcheck // compared by tests
+}
+
+func (r *repo) remove() error {
+	r.t.Helper()
+	d := r.open()
+	defer func() { _ = d.Close() }()
+	return hide.Remove(d) //nolint:wrapcheck // compared by tests
+}
+
 func (r *repo) apply(rules hide.Rules) hide.Warnings {
 	r.t.Helper()
-	w, err := hide.Apply(r.root, r.exclude, rules)
+	w, err := r.try(rules)
 	if err != nil {
 		r.t.Fatalf("Apply: %v", err)
 	}
@@ -73,7 +103,7 @@ func files(paths ...string) []history.Tracked {
 	return out
 }
 
-func git(paths ...string) hide.Rules { return hide.Rules{Git: true, Tracked: files(paths...)} }
+func rulesFor(paths ...string) hide.Rules { return hide.Rules{Tracked: files(paths...)} }
 
 func TestApplyHidesFromGit(t *testing.T) {
 	t.Parallel()
@@ -81,7 +111,7 @@ func TestApplyHidesFromGit(t *testing.T) {
 	r.write("AGENTS.md", word)
 	r.write("notes/a.md", word)
 	r.write("src/main.go", word)
-	if w := r.apply(git("AGENTS.md", "notes/")); len(w) != 0 {
+	if w := r.apply(rulesFor("AGENTS.md", "notes/")); len(w) != 0 {
 		t.Errorf("warnings = %q", w)
 	}
 	if got := testkit.WouldAdd(t, r.root); !slices.Equal(got, []string{"src/main.go"}) {
@@ -97,11 +127,11 @@ func TestApplyHidesFromGit(t *testing.T) {
 	}
 	// Applying again rewrites nothing, and fewer paths means fewer entries.
 	before := r.read(".git/info/exclude") + r.read(".ignore")
-	r.apply(git("AGENTS.md", "notes/"))
+	r.apply(rulesFor("AGENTS.md", "notes/"))
 	if after := r.read(".git/info/exclude") + r.read(".ignore"); after != before {
 		t.Errorf("the second Apply changed the files:\n%s\nwas:\n%s", after, before)
 	}
-	r.apply(git("AGENTS.md"))
+	r.apply(rulesFor("AGENTS.md"))
 	if got := testkit.WouldAdd(t, r.root); !slices.Equal(got, []string{"notes", "src/main.go"}) {
 		t.Errorf("git add -A stages %q", got)
 	}
@@ -128,7 +158,7 @@ func TestCheckEmptyFolder(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(r.root, "notes"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_, err := hide.Apply(r.root, r.exclude, git("notes/"))
+	_, err := r.try(rulesFor("notes/"))
 	var visible *hide.VisibleError
 	if !errors.As(err, &visible) || !slices.Contains(visible.Paths, "notes") {
 		t.Errorf("Apply = %v, want notes reported as visible", err)
@@ -154,7 +184,7 @@ func TestApplyUndoesItsEntryWhenVisible(t *testing.T) {
 			r := newRepo(t)
 			r.write(".gitignore", "!AGENTS.md\n")
 			r.write(".git/info/exclude", before)
-			if _, err := hide.Apply(r.root, r.exclude, git("AGENTS.md")); err == nil {
+			if _, err := r.try(rulesFor("AGENTS.md")); err == nil {
 				t.Fatal("Apply succeeded")
 			}
 			if got := r.read(".git/info/exclude"); got != before {
@@ -172,7 +202,7 @@ func TestApplyUndoesItsEntryWhenVisible(t *testing.T) {
 		if err := os.RemoveAll(filepath.Dir(r.exclude)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := hide.Apply(r.root, r.exclude, git("AGENTS.md")); err == nil {
+		if _, err := r.try(rulesFor("AGENTS.md")); err == nil {
 			t.Fatal("Apply succeeded")
 		}
 		if !r.missing(".git/info/exclude") {
@@ -182,10 +212,10 @@ func TestApplyUndoesItsEntryWhenVisible(t *testing.T) {
 	t.Run("keeps earlier entries", func(t *testing.T) {
 		t.Parallel()
 		r := newRepo(t)
-		r.apply(git("ok.md"))
+		r.apply(rulesFor("ok.md"))
 		before := r.read(".git/info/exclude")
 		r.write(".gitignore", "!AGENTS.md\n")
-		if _, err := hide.Apply(r.root, r.exclude, git("ok.md", "AGENTS.md")); err == nil {
+		if _, err := r.try(rulesFor("ok.md", "AGENTS.md")); err == nil {
 			t.Fatal("Apply succeeded")
 		}
 		if got := r.read(".git/info/exclude"); got != before {
@@ -196,7 +226,7 @@ func TestApplyUndoesItsEntryWhenVisible(t *testing.T) {
 		t.Parallel()
 		r := newRepo(t)
 		r.write(".gitignore", "!/.ignore\n")
-		_, err := hide.Apply(r.root, r.exclude, git("AGENTS.md"))
+		_, err := r.try(rulesFor("AGENTS.md"))
 		var visible *hide.VisibleError
 		if !errors.As(err, &visible) || !slices.Equal(visible.Paths, []string{".ignore"}) {
 			t.Errorf("Apply = %v", err)
@@ -209,14 +239,14 @@ func TestApplyUndoesItsEntryWhenVisible(t *testing.T) {
 
 func TestDifficultNames(t *testing.T) {
 	t.Parallel()
-	names := []string{"#a", "!b", "c ", "cc  ", "d*", "[e]", "f?", `g\h`, "{i,j}", "-k", "l\tm", "n'\"o", "cafe\u0301.md", "caf\u00e9-composed.md"}
+	names := []string{"#a", "!b", "c ", "cc  ", "d*", "[e]", "f?", `g\h`, "{i,j}", "-k", "l\tm", "n'\"o", "cafe\u0301.md", "caf\u00e9-composed.md", ":o", "tab\t", "nbsp\u00a0"}
 	r := newRepo(t)
 	for _, n := range names {
 		r.write(n, word)
 		r.write("in "+n+"/x", word)
 	}
 	// Not hidden: a pattern that is not escaped would match these too.
-	others := []string{"dd", "e", "f1", "i", "j"}
+	others := []string{"dd", "e", "f1", "i", "j", "o"}
 	for _, n := range others {
 		r.write(n, word)
 	}
@@ -225,7 +255,7 @@ func TestDifficultNames(t *testing.T) {
 		tracked = append(tracked, n, "in "+n+"/")
 		inside = append(inside, n, "in "+n+"/x")
 	}
-	r.apply(git(tracked...))
+	r.apply(rulesFor(tracked...))
 	if got := testkit.WouldAdd(t, r.root); !slices.Equal(got, others) {
 		t.Errorf("git add -A stages %q, want %q", got, others)
 	}
@@ -235,7 +265,7 @@ func TestDifficultNames(t *testing.T) {
 		t.Errorf("search finds %q\nwant %q", got, want)
 	}
 
-	if _, err := hide.Apply(r.root, r.exclude, git("two\nlines")); err == nil || !strings.Contains(err.Error(), "line break") {
+	if _, err := r.try(rulesFor("two\nlines")); err == nil || !strings.Contains(err.Error(), "line break") {
 		t.Errorf("a line break: %v", err)
 	}
 }
@@ -249,7 +279,7 @@ func TestSearchRules(t *testing.T) {
 	} {
 		r.write(f, word)
 	}
-	rules := git("notes/", ".claude/commands/")
+	rules := rulesFor("notes/", ".claude/commands/")
 	rules.Closed = []string{"notes/.env", "notes/sub", "notes/br\neak"}
 	r.apply(rules)
 	want := []string{".claude/commands/c.md", "notes/.d/z", "notes/.hid", "notes/a.md", "src/main.go"}
@@ -265,7 +295,7 @@ func TestSiblingsUnderDotFolder(t *testing.T) {
 		r.write(f, word)
 	}
 	r.write(".gitignore", "build/\n")
-	r.apply(git(".claude/commands/", ".claude/agents/", ".claude/deep/er/", "build/keep.md", "src/AGENTS.md"))
+	r.apply(rulesFor(".claude/commands/", ".claude/agents/", ".claude/deep/er/", "build/keep.md", "src/AGENTS.md"))
 	want := []string{".claude/agents/b", ".claude/commands/a", ".claude/deep/er/c", "build/keep.md", "src/AGENTS.md", "src/main.go"}
 	if got := testkit.Search(t, r.root, word); !slices.Equal(got, want) {
 		t.Errorf("search finds %q\nwant %q", got, want)
@@ -276,7 +306,7 @@ func TestExistingIgnoreLeftAlone(t *testing.T) {
 	t.Parallel()
 	r := newRepo(t)
 	r.write(".ignore", "dist\n")
-	w := r.apply(git("AGENTS.md"))
+	w := r.apply(rulesFor("AGENTS.md"))
 	if len(w) != 1 || !strings.Contains(w[0], ".ignore") {
 		t.Errorf("warnings = %q", w)
 	}
@@ -286,7 +316,7 @@ func TestExistingIgnoreLeftAlone(t *testing.T) {
 	if got := testkit.WouldAdd(t, r.root); !slices.Equal(got, []string{".ignore"}) {
 		t.Errorf("the project's own .ignore must stay visible to git; stages %q", got)
 	}
-	if err := hide.Remove(r.root, r.exclude); err != nil {
+	if err := r.remove(); err != nil {
 		t.Fatal(err)
 	}
 	if got := r.read(".ignore"); got != "dist\n" {
@@ -300,7 +330,7 @@ func TestExistingIgnoreLeftAlone(t *testing.T) {
 	if err := os.Remove(filepath.Join(r.root, ".ignore")); err != nil {
 		t.Fatal(err)
 	}
-	if w := r.apply(git("AGENTS.md")); len(w) != 1 || !r.missing(".ignore") {
+	if w := r.apply(rulesFor("AGENTS.md")); len(w) != 1 || !r.missing(".ignore") {
 		t.Errorf("warnings = %q, .ignore created: %v", w, !r.missing(".ignore"))
 	}
 }
@@ -310,11 +340,11 @@ func TestOldBlockUntouched(t *testing.T) {
 	r := newRepo(t)
 	old := "mine\n# >>> aimd managed block (do not edit by hand)\n# note\n/CLAUDE.md\n# <<< aimd managed block\nlast\n"
 	r.write(".git/info/exclude", old)
-	r.apply(git("AGENTS.md"))
+	r.apply(rulesFor("AGENTS.md"))
 	if got := r.read(".git/info/exclude"); !strings.HasPrefix(got, old) || !strings.Contains(got, "\n/AGENTS.md\n") {
 		t.Errorf("exclude = %q", got)
 	}
-	if err := hide.Remove(r.root, r.exclude); err != nil {
+	if err := r.remove(); err != nil {
 		t.Fatal(err)
 	}
 	if got := r.read(".git/info/exclude"); got != old {
@@ -323,7 +353,7 @@ func TestOldBlockUntouched(t *testing.T) {
 	if !r.missing(".ignore") {
 		t.Error(".ignore is still there")
 	}
-	if err := hide.Remove(r.root, r.exclude); err != nil {
+	if err := r.remove(); err != nil {
 		t.Errorf("Remove again: %v", err)
 	}
 }
@@ -331,13 +361,13 @@ func TestOldBlockUntouched(t *testing.T) {
 func TestRemoveKeepsOtherSearchRules(t *testing.T) {
 	t.Parallel()
 	r := newRepo(t)
-	r.apply(git("AGENTS.md"))
+	r.apply(rulesFor("AGENTS.md"))
 	r.write(".ignore", r.read(".ignore")+"dist\n")
-	r.apply(git("AGENTS.md", "notes/"))
+	r.apply(rulesFor("AGENTS.md", "notes/"))
 	if got := r.read(".ignore"); !strings.HasSuffix(got, "dist\n") || !strings.Contains(got, "!/notes/**") {
 		t.Errorf(".ignore = %q", got)
 	}
-	if err := hide.Remove(r.root, r.exclude); err != nil {
+	if err := r.remove(); err != nil {
 		t.Fatal(err)
 	}
 	if got := r.read(".ignore"); got != "dist\n" {
@@ -360,10 +390,10 @@ func TestDamagedMarkersStop(t *testing.T) {
 			t.Parallel()
 			r := newRepo(t)
 			r.write(".git/info/exclude", content)
-			if _, err := hide.Apply(r.root, r.exclude, git("b")); err == nil {
+			if _, err := r.try(rulesFor("b")); err == nil {
 				t.Error("Apply succeeded")
 			}
-			if err := hide.Remove(r.root, r.exclude); err == nil {
+			if err := r.remove(); err == nil {
 				t.Error("Remove succeeded")
 			}
 			if got := r.read(".git/info/exclude"); got != content {
@@ -396,7 +426,7 @@ func TestPlainFolder(t *testing.T) {
 	if !r.missing(".ignore") {
 		t.Error(".ignore stays although nothing needs it")
 	}
-	if err := hide.Remove(r.root, ""); err != nil {
+	if err := r.remove(); err != nil {
 		t.Error(err)
 	}
 }
@@ -456,7 +486,7 @@ func TestOtherWorktreeSpelling(t *testing.T) {
 	t.Parallel()
 	r := newRepo(t)
 	r.write("cafe\u0301/x", word)
-	r.apply(git("cafe\u0301/"))
+	r.apply(rulesFor("cafe\u0301/"))
 	if got := testkit.WouldAdd(t, r.root); len(got) != 0 {
 		t.Errorf("git add -A stages %q", got)
 	}
