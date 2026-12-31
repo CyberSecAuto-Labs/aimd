@@ -55,17 +55,25 @@ func (c Crash) AtEveryStep(t *testing.T) {
 		t.Fatal("the operation has no steps")
 	}
 
-	if share := os.Getenv(shareVar); share != "" {
-		var mine, of int
-		if _, err := fmt.Sscanf(share, "%d/%d", &mine, &of); err != nil {
-			t.Fatalf("%s=%s: %v", shareVar, share, err)
-		}
-		for i := mine; i < len(steps); i += of {
-			c.atStep(t, i, steps[i])
-		}
+	Each(t, steps, func(t *testing.T, i int) { c.atStep(t, i, steps[i]) })
+}
+
+// Each runs a subtest for every name, shared out to several processes. It must be
+// the last thing in a test, and what comes before runs in each of them.
+func Each(t *testing.T, names []string, run func(t *testing.T, i int)) {
+	t.Helper()
+	share := os.Getenv(shareVar)
+	if share == "" {
+		shareOut(t, min(runtime.NumCPU(), 8, len(names)), len(names))
 		return
 	}
-	shareOut(t, min(runtime.NumCPU(), 8, len(steps)), len(steps))
+	var mine, of int
+	if _, err := fmt.Sscanf(share, "%d/%d", &mine, &of); err != nil {
+		t.Fatalf("%s=%s: %v", shareVar, share, err)
+	}
+	for i := mine; i < len(names); i += of {
+		t.Run(fmt.Sprintf("%02d %s", i, names[i]), func(t *testing.T) { run(t, i) })
+	}
 }
 
 const shareVar = "AIMD_TEST_SHARE"
@@ -100,32 +108,30 @@ func shareOut(t *testing.T, n, steps int) {
 }
 
 func (c Crash) atStep(t *testing.T, i int, name string) {
-	step := fmt.Sprintf("%02d %s", i, name)
-	t.Run(step, func(t *testing.T) {
-		w := c.Setup(t)
-		e := w.Engine()
-		n := 0
-		e.Step = func(string) error {
-			n++
-			if n > i {
-				return errCrash
-			}
-			return nil
+	t.Helper()
+	w := c.Setup(t)
+	e := w.Engine()
+	n := 0
+	e.Step = func(string) error {
+		n++
+		if n > i {
+			return errCrash
 		}
-		if err := c.Op(w, e); err == nil {
-			t.Fatal("success was reported although the operation was interrupted")
-		}
-		if c.Stopped != nil {
-			c.Stopped(t, w, step)
-		}
-		if c.Between != nil {
-			c.Between(w)
-		}
-		if err := c.Op(w, w.Engine()); err != nil {
-			t.Fatalf("second try: %v", err)
-		}
-		c.Check(t, w, step)
-	})
+		return nil
+	}
+	if err := c.Op(w, e); err == nil {
+		t.Fatal("success was reported although the operation was interrupted")
+	}
+	if c.Stopped != nil {
+		c.Stopped(t, w, name)
+	}
+	if c.Between != nil {
+		c.Between(w)
+	}
+	if err := c.Op(w, w.Engine()); err != nil {
+		t.Fatalf("second try: %v", err)
+	}
+	c.Check(t, w, name)
 }
 
 // HoldLock takes the store lock, as another aimd would, until the test ends.

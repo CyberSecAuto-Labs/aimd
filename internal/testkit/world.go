@@ -324,3 +324,18 @@ func Diff(a, b map[string]string) []string {
 	slices.Sort(out)
 	return out
 }
+
+// Contents returns everything a folder's file was ever saved with, read with plain
+// git from the history of the store's branch.
+func (w *World) Contents(f *Folder, rel string) []string {
+	w.T.Helper()
+	path := "projects/" + f.Key + "/files/" + rel
+	var found []string
+	for _, id := range strings.Fields(Git(w.T, w.StoreDir(), "rev-list", "main")) {
+		if entry := Git(w.T, w.StoreDir(), "ls-tree", "-z", id, "--", path); entry != "" {
+			found = append(found, Git(w.T, w.StoreDir(), "cat-file", "blob", strings.Fields(entry)[2]))
+		}
+	}
+	slices.Sort(found)
+	return slices.Compact(found)
+}
