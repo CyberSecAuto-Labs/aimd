@@ -11,8 +11,10 @@ import (
 type PushState int
 
 const (
+	// NotPushed means that no push was tried.
+	NotPushed PushState = iota
 	// Pushed means the remote now has the last save.
-	Pushed PushState = iota
+	Pushed
 	// NothingToPush means the remote already had it.
 	NothingToPush
 	// Offline means the remote could not be reached. The next push tries again.
@@ -25,7 +27,7 @@ const (
 )
 
 func (p PushState) String() string {
-	return [...]string{"pushed", "nothing to push", "offline", "rejected", "unknown saves"}[p]
+	return [...]string{"not pushed", "pushed", "nothing to push", "offline", "rejected", "unknown saves"}[p]
 }
 
 // fetch updates what is known about the remote. Only the approved address is
@@ -35,12 +37,17 @@ func (s *Store) fetch() error {
 	return err
 }
 
-// Push sends the last save to the approved address. A failure to reach the remote
-// or a refusal is a state, explained by PushProblem, and leaves the save in place.
-func (s *Store) Push() (PushState, error) {
+// Push sends the last save, which must be id, to the approved address. A failure to
+// reach the remote or a refusal is a state, explained by PushProblem, and leaves the
+// save in place.
+func (s *Store) Push(id CommitID) (PushState, error) {
 	s.problem = ""
 	if err := s.checkAddress(); err != nil {
-		return Rejected, err
+		return NotPushed, err
+	}
+	head, err := s.at(id)
+	if err != nil {
+		return NotPushed, err
 	}
 	if err := s.fetch(); err != nil {
 		s.problem = err.Error()
@@ -48,14 +55,10 @@ func (s *Store) Push() (PushState, error) {
 	}
 	tip, err := s.remoteTip()
 	if err != nil {
-		return Offline, err
+		return NotPushed, err
 	}
 	if err := s.refuseOld(tip); err != nil {
-		return Offline, err
-	}
-	head, err := s.Head()
-	if err != nil {
-		return Offline, err
+		return NotPushed, err
 	}
 	if head == tip {
 		return NothingToPush, nil
@@ -66,7 +69,7 @@ func (s *Store) Push() (PushState, error) {
 		}
 		known, err := s.isAncestor(tip, string(head))
 		if err != nil {
-			return Offline, err
+			return NotPushed, err
 		}
 		if !known {
 			return UnknownSaves, nil

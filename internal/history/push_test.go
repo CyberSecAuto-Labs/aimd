@@ -1,6 +1,7 @@
 package history_test
 
 import (
+	"errors"
 	"os"
 	"slices"
 	"strings"
@@ -184,5 +185,19 @@ func TestWipeOfflineChangesNothing(t *testing.T) {
 	}
 	if head(t, s) != id {
 		t.Error("the local store changed")
+	}
+}
+
+func TestPushOnlyTheExpectedSave(t *testing.T) {
+	t.Parallel()
+	remote := testkit.NewRemote(t)
+	s := newStore(t, remote)
+	mine := save(t, s, key, map[string]string{"a": "1"})
+	save(t, s, key, map[string]string{"a": "2"})
+	if state, err := s.Push(mine); !errors.Is(err, history.ErrStoreChanged) || state != history.NotPushed {
+		t.Errorf("Push = %v, %v", state, err)
+	}
+	if refs := testkit.Git(t, remote, "for-each-ref"); refs != "" {
+		t.Errorf("the remote received:\n%s", refs)
 	}
 }
