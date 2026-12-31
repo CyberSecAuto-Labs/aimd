@@ -85,6 +85,21 @@ func FromGit(d *projfs.Dir, r Rules) error {
 	return errors.Join(hideFromGit(d, r.asSpelled(d), ours), d.StillThere())
 }
 
+// Verify returns a VisibleError if git would show one of the tracked paths now.
+func Verify(d *projfs.Dir, tracked []history.Tracked) error {
+	if !d.InGit() {
+		return nil
+	}
+	visible, err := Check(d.Path(), Probes(Rules{Tracked: tracked}.asSpelled(d).Tracked))
+	if err != nil {
+		return err
+	}
+	if len(visible) > 0 {
+		return &VisibleError{Paths: reported(visible)}
+	}
+	return nil
+}
+
 // Searchable lists the tracked paths in the root .ignore, so that search finds them
 // although Git ignores them. That file names private files, so it is only written
 // while Git ignores the file itself.
@@ -121,7 +136,7 @@ func Searchable(d *projfs.Dir, r Rules) (Warnings, error) {
 			return nil, err
 		}
 	}
-	return warnings, d.StillThere()
+	return warnings, errors.Join(d.StillThere())
 }
 
 // setSearchEntry hides the root .ignore from git, or stops hiding it.
