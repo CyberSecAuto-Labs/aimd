@@ -7,8 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -86,6 +89,9 @@ func (d *Dir) Replace(rel string, c Content, p history.Proof, verify func(histor
 	if err := d.step("swap"); err != nil {
 		return Outcome{}, err
 	}
+	if err := d.ready(rel, parent); err != nil {
+		return Outcome{}, errors.Join(err, it.remove())
+	}
 	if err := d.exchange(int(it.dir.Fd()), contentF, int(parent.Fd()), name); err != nil {
 		return Outcome{}, errors.Join(fmt.Errorf("replacing %s: %w", rel, err), it.remove())
 	}
@@ -101,7 +107,7 @@ func (d *Dir) Replace(rel string, c Content, p history.Proof, verify func(histor
 	if err := it.file.Chmod(mode); err != nil {
 		return out, fmt.Errorf("setting permissions of %s: %w", rel, err)
 	}
-	if err := errors.Join(flush(it.file), flush(parent), flush(it.dir)); err != nil {
+	if err := errors.Join(flush(it.file), flushFolder(parent), flushFolder(it.dir)); err != nil {
 		return out, err
 	}
 	displaced, err := d.readIn(it.dir, contentF, SizeLimit)
@@ -112,7 +118,17 @@ func (d *Dir) Replace(rel string, c Content, p history.Proof, verify func(histor
 	if !out.Expected {
 		out.Displaced = &displaced
 	}
-	return out, nil
+	return out, d.stillAt(rel, parent)
+}
+
+// ready makes the last checks before a file is put into the project.
+func (d *Dir) ready(rel string, parent *os.File) error {
+	if d.Guard != nil {
+		if err := d.Guard(rel); err != nil {
+			return err
+		}
+	}
+	return d.stillAt(rel, parent)
 }
 
 // Create puts a new file at rel, making its folders. If something is there by then,
@@ -140,6 +156,9 @@ func (d *Dir) Create(rel string, c Content, n Note) error {
 	if err := d.step("swap"); err != nil {
 		return err
 	}
+	if err := d.ready(rel, parent); err != nil {
+		return errors.Join(err, it.remove())
+	}
 	if err := moveNew(int(it.dir.Fd()), contentF, int(parent.Fd()), name); err != nil {
 		if errors.Is(err, unix.EEXIST) {
 			err = ErrExists
@@ -149,10 +168,10 @@ func (d *Dir) Create(rel string, c Content, n Note) error {
 	if err := d.step("swapped"); err != nil {
 		return err
 	}
-	if err := errors.Join(flush(it.file), flush(parent)); err != nil {
+	if err := errors.Join(flush(it.file), flushFolder(parent)); err != nil {
 		return err
 	}
-	return it.remove()
+	return errors.Join(it.remove(), d.stillAt(rel, parent))
 }
 
 func newMode(exec bool) os.FileMode {
@@ -180,7 +199,9 @@ type item struct {
 	file  *os.File
 }
 
-// prepare writes c and its note to the staging folder and flushes both.
+// prepare writes c and its note to the staging folder and flushes both. The note
+// comes before the content, so that content without a note is never taken for
+// something that was only prepared.
 func (d *Dir) prepare(c Content, n Note) (*item, error) {
 	if err := d.step("stage"); err != nil {
 		return nil, err
@@ -200,14 +221,14 @@ func (d *Dir) prepare(c Content, n Note) (*item, error) {
 func (it *item) fill(d *Dir, c Content, n Note) error {
 	it.id = n.At.UTC().Format("20060102-150405-") + randomID()
 	name := itemPrefix + it.id
-	if err := makeFolder(it.stage, name); err != nil {
+	if err := makeFolder(it.stage, name, 0o700); err != nil {
 		return err
 	}
 	var err error
 	if it.dir, err = openFolder(it.stage, name); err != nil {
 		return err
 	}
-	if it.file, err = writeNew(it.dir, contentF, c.Bytes); err != nil {
+	if it.file, err = writeNew(it.dir, contentF, nil); err != nil {
 		return errors.Join(err, it.remove())
 	}
 	if err := d.step("note"); err != nil {
@@ -227,7 +248,13 @@ func (it *item) fill(d *Dir, c Content, n Note) error {
 		return errors.Join(err, it.remove())
 	}
 	_ = note.Close()
-	if err := errors.Join(flush(it.dir), flush(it.stage)); err != nil {
+	if err := errors.Join(flushFolder(it.dir), flushFolder(it.stage)); err != nil {
+		return errors.Join(err, it.remove())
+	}
+	if _, err := it.file.Write(c.Bytes); err != nil {
+		return errors.Join(fmt.Errorf("writing %s: %w", it.file.Name(), err), it.remove())
+	}
+	if err := flush(it.file); err != nil {
 		return errors.Join(err, it.remove())
 	}
 	return nil
@@ -332,10 +359,7 @@ func (d *Dir) leftover(stage *os.File, id string) (Leftover, error) {
 	staged := uint64(0)
 	note, err := d.readIn(dir, noteF, 1<<20)
 	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		// The swap only happens once the note is on disk.
-		return l, nil
-	case err != nil:
+	case err != nil: // also when there is none
 		l.damaged = true
 	default:
 		var n diskNote
@@ -352,7 +376,8 @@ func (d *Dir) leftover(stage *os.File, id string) (Leftover, error) {
 	if err != nil {
 		return l, err
 	}
-	l.Swapped = l.damaged || st.Ino != staged
+	// An empty file without a good note is what an interrupted preparation leaves.
+	l.Swapped = st.Ino != staged && (!l.damaged || st.Size > 0)
 	if c, err := d.readIn(dir, contentF, SizeLimit); err == nil {
 		l.Content = &c
 	}
@@ -381,7 +406,7 @@ func (d *Dir) Discard(l Leftover, p history.Proof, verify func(history.Proof) er
 	}
 	switch {
 	case l.damaged:
-		return fmt.Errorf("%s: its note is damaged", l.Where)
+		return fmt.Errorf("%s: its note is missing or damaged", l.Where)
 	case l.Content == nil:
 		return fmt.Errorf("%s: %w", l.Where, ErrNotFile)
 	case now.Sub(l.Note.At) < keepFor:
@@ -392,7 +417,51 @@ func (d *Dir) Discard(l Leftover, p history.Proof, verify func(history.Proof) er
 	if err := verify(p); err != nil {
 		return fmt.Errorf("checking the save of %s: %w", l.Note.Path, err)
 	}
+	err = d.drop(it.dir, contentF, func(c Content) bool { return p.Covers(l.Note.Key, l.Note.Path, c.Bytes, c.Exec) })
+	if err != nil {
+		return err
+	}
 	return it.remove()
+}
+
+// drop deletes a kept file if saved still says so for its content as it is now. An
+// editor can write to it at any moment, so drop looks again right before deleting
+// and also after, while it can still bring the content back.
+func (d *Dir) drop(dir *os.File, name string, saved func(Content) bool) error {
+	path := filepath.Join(dir.Name(), name)
+	if err := d.step("discard"); err != nil {
+		return err
+	}
+	fd, err := openat(int(dir.Fd()), name, unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("opening %s: %w", path, err)
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer func() { _ = f.Close() }()
+	before, err := d.readIn(dir, name, SizeLimit)
+	if err != nil {
+		return err
+	}
+	if !saved(before) {
+		return fmt.Errorf("%s has content that is not saved", path)
+	}
+	if err := unix.Unlinkat(int(dir.Fd()), name, 0); err != nil {
+		return fmt.Errorf("removing %s: %w", path, err)
+	}
+	stop := d.step("discarded")
+	after, err := io.ReadAll(io.NewSectionReader(f, 0, math.MaxInt64))
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", path, err)
+	}
+	if bytes.Equal(after, before.Bytes) {
+		return stop
+	}
+	back, err := writeNew(dir, name, after)
+	if err != nil {
+		return err
+	}
+	_ = back.Close()
+	return errors.Join(fmt.Errorf("%s was written to just now, so it stays", path), stop)
 }
 
 // CanSwap returns an error if files at the given paths could not be replaced in one
@@ -406,19 +475,14 @@ func (d *Dir) CanSwap(rels ...string) error {
 	if err := d.sameDisk(stage, rels); err != nil {
 		return err
 	}
-	names := []string{"try-1", "try-2"}
-	defer func() {
-		for _, n := range names {
-			_ = unix.Unlinkat(int(stage.Fd()), n, 0)
-		}
-	}()
+	names := []string{"try-" + randomID(), "try-" + randomID()}
 	for _, n := range names {
-		_ = unix.Unlinkat(int(stage.Fd()), n, 0) // from an interrupted try
 		f, err := writeNew(stage, n, []byte(n))
 		if err != nil {
 			return err
 		}
 		_ = f.Close()
+		defer func() { _ = unix.Unlinkat(int(stage.Fd()), n, 0) }()
 	}
 	if err := d.exchange(int(stage.Fd()), names[0], int(stage.Fd()), names[1]); err != nil {
 		return fmt.Errorf("this disk cannot swap two files in one step: %w", err)
@@ -431,17 +495,17 @@ func (d *Dir) CanSwap(rels ...string) error {
 }
 
 func (d *Dir) sameDisk(stage *os.File, rels []string) error {
-	want, err := stat(stage)
+	want, err := d.diskOf(stage)
 	if err != nil {
 		return err
 	}
 	check := func(f *os.File) error {
-		st, err := stat(f)
+		got, err := d.diskOf(f)
 		if err != nil {
 			return err
 		}
-		if st.Dev != want.Dev {
-			return fmt.Errorf("%s and %s are on different disks, so files cannot be replaced safely", f.Name(), stage.Name())
+		if got != want {
+			return fmt.Errorf("%s: %w", f.Name(), ErrOtherDisk)
 		}
 		return nil
 	}
@@ -450,8 +514,10 @@ func (d *Dir) sameDisk(stage *os.File, rels []string) error {
 	}
 	for _, rel := range rels {
 		parent, _, err := d.openParent(rel, false)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue // its folders will be made on the project's disk
+		// Missing folders will be made on the disk of the nearest one that exists.
+		for errors.Is(err, fs.ErrNotExist) {
+			rel = path.Dir(rel)
+			parent, _, err = d.openParent(rel, false)
 		}
 		if err != nil {
 			return err
