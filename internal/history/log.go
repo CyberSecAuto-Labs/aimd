@@ -1,0 +1,123 @@
+package history
+
+import (
+	"fmt"
+	"strings"
+	"time"
+)
+
+// ChangeKind is what a save did to a file.
+type ChangeKind int
+
+// The kinds of change.
+const (
+	Added ChangeKind = iota
+	Changed
+	Deleted
+)
+
+func (k ChangeKind) String() string { return [...]string{"added", "changed", "deleted"}[k] }
+
+// PathChange is one file in a save.
+type PathChange struct {
+	Path string
+	Kind ChangeKind
+}
+
+// Version is a save that changed something in a project.
+type Version struct {
+	ID            CommitID
+	When          time.Time
+	Machine, Verb string
+	Changes       []PathChange
+}
+
+// Log lists the saves that changed path, newest first: a file, a folder, or
+// everything in the project for "". It includes saves from another machine that
+// KeepMine joined. A limit of 0 means all.
+func (s *Store) Log(key, path string, limit int) ([]Version, error) {
+	if err := checkKey(key); err != nil {
+		return nil, fmt.Errorf("project key %q: %w", key, err)
+	}
+	head, err := s.Head()
+	if err != nil || head == "" {
+		return nil, err
+	}
+	root := projects + key + "/" + filesName
+	where := strings.TrimSuffix(root+path, "/")
+
+	// Full history: by default git skips a line of history whose end result was
+	// not kept, which is exactly where the other machine's versions are.
+	out, err := s.git("--literal-pathspecs", "rev-list", "--full-history", "--no-commit-header",
+		"--format=%H%x1f%cI%x1f%(trailers:key=Aimd-Verb,valueonly,separator=%x20)%x1f%(trailers:key=Aimd-Machine,valueonly,separator=%x20)",
+		string(head), "--", where)
+	if err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	var found []Version
+	var ids strings.Builder
+	for _, l := range strings.Split(strings.TrimSuffix(string(out), "\n"), "\n") {
+		f := strings.Split(l, "\x1f")
+		if len(f) != 4 {
+			return nil, fmt.Errorf("unexpected line in the store's history: %q", l)
+		}
+		when, err := time.Parse(time.RFC3339, f[1])
+		if err != nil {
+			return nil, fmt.Errorf("reading the store's history: %w", err)
+		}
+		found = append(found, Version{ID: CommitID(f[0]), When: when, Verb: f[2], Machine: f[3]})
+		ids.WriteString(f[0] + "\n")
+	}
+
+	changes, err := s.changes(ids.String(), root, where)
+	if err != nil {
+		return nil, err
+	}
+	var versions []Version
+	for _, v := range found {
+		v.Changes = changes[v.ID]
+		if len(v.Changes) == 0 {
+			continue // a KeepMine commit, which changes nothing here
+		}
+		versions = append(versions, v)
+		if len(versions) == limit {
+			break
+		}
+	}
+	return versions, nil
+}
+
+// changes compares each commit in ids with its first parent, below where.
+func (s *Store) changes(ids, root, where string) (map[CommitID][]PathChange, error) {
+	out, err := command{dir: s.dir, in: []byte(ids), args: []string{"--literal-pathspecs", "diff-tree", "--stdin", "--root", "-r", "-z",
+		"--raw", "--no-renames", "--no-abbrev", "--diff-merges=first-parent", "--", where}}.run()
+	if err != nil {
+		return nil, err
+	}
+	found := map[CommitID][]PathChange{}
+	var at CommitID
+	fields := strings.Split(string(out), "\x00")
+	for i := 0; i < len(fields); i++ {
+		f := fields[i]
+		if !strings.HasPrefix(f, ":") {
+			at = CommitID(f) // also the empty field at the end
+			continue
+		}
+		i++
+		if i == len(fields) {
+			return nil, fmt.Errorf("unexpected end of the store's history after %q", f)
+		}
+		c := PathChange{Path: strings.TrimPrefix(fields[i], root), Kind: Changed}
+		switch f[strings.LastIndex(f, " ")+1:] {
+		case "A":
+			c.Kind = Added
+		case "D":
+			c.Kind = Deleted
+		}
+		found[at] = append(found[at], c)
+	}
+	return found, nil
+}
