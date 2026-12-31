@@ -1,0 +1,99 @@
+package testkit_test
+
+import (
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/CyberSecAuto-Labs/aimd/internal/engine"
+	"github.com/CyberSecAuto-Labs/aimd/internal/testkit"
+)
+
+var template = testkit.Template{Build: func(w *testkit.World) {
+	w.Git.Write("a", "1")
+	w.Plain.Write("n/b", "1")
+	w.Track(w.Git, "a")
+	w.Track(w.Plain, "n")
+}}
+
+// Copies of a world must work like the original and share nothing with it.
+func TestTemplate(t *testing.T) {
+	one, two := template.New(t), template.New(t)
+	for _, w := range []*testkit.World{one, two} {
+		w.WantSaved(w.Git, map[string]string{"a": "1"})
+	}
+	before := two.Git.Snapshot()
+	one.Git.Write("a", "2")
+	one.Plain.Remove("n/b")
+	one.Plain.Write("n/c", "2")
+	for _, f := range []*testkit.Folder{one.Git, one.Plain} {
+		if r := one.Save(f); !r.Made || r.PushProblem != "" {
+			t.Errorf("report = %+v", r)
+		}
+	}
+	one.WantSaved(one.Git, map[string]string{"a": "2"})
+	one.WantSaved(one.Plain, map[string]string{"n/c": "2"})
+	two.WantSaved(two.Git, map[string]string{"a": "1"})
+	two.WantSaved(two.Plain, map[string]string{"n/b": "1"})
+	if !maps.Equal(before, two.Git.Snapshot()) || two.Git.Read("a") != "1" || one.Plain.Read("n/b") != "(missing)" {
+		t.Error("the copies share files")
+	}
+	if got := testkit.BranchFiles(t, two.Remote, two.Git.Key); !maps.Equal(got, map[string]string{"a": "1"}) {
+		t.Errorf("the other remote has %q", got)
+	}
+}
+
+func TestDiff(t *testing.T) {
+	a := map[string]string{"same": "1", "changed": "1", "gone": "1"}
+	b := map[string]string{"same": "1", "changed": "2", "new": "1"}
+	if got := testkit.Diff(a, b); !slices.Equal(got, []string{`changed: "1" became "2"`, `gone: "1" became ""`, `new: new, "1"`}) {
+		t.Errorf("Diff = %q", got)
+	}
+}
+
+func TestAtEveryStep(t *testing.T) {
+	stopped := 0
+	testkit.Crash{
+		Setup: func(t *testing.T) *testkit.World {
+			w := template.New(t)
+			w.Git.Write("a", "2")
+			return w
+		},
+		Op: func(w *testkit.World, e *engine.Engine) error {
+			_, err := e.Save(w.Project(e, w.Git), "save")
+			return err //nolint:wrapcheck // a test
+		},
+		Between: func(w *testkit.World) { w.Save(w.Plain) },
+		Stopped: func(*testing.T, *testkit.World, string) { stopped++ },
+		Check: func(t *testing.T, w *testkit.World, step string) {
+			w.WantSaved(w.Git, map[string]string{"a": "2"})
+			if step != "none" && stopped == 0 {
+				t.Error("the operation was not stopped")
+			}
+		},
+	}.AtEveryStep(t)
+}
+
+func TestSnapshot(t *testing.T) {
+	w := testkit.NewWorld(t)
+	w.Git.Write("d/run", "x")
+	if err := os.Chmod(filepath.Join(w.Git.Root, "d/run"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("d/run", filepath.Join(w.Git.Root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	w.Git.Write(".git/aimd/kept", "y")
+	got := w.Git.Snapshot()
+	for name, want := range map[string]string{"d/run": "-rwx------ x", ".git/aimd/kept": "-rw------- y"} {
+		if got[name] != want {
+			t.Errorf("%s = %q, want %q", name, got[name], want)
+		}
+	}
+	if !strings.HasSuffix(got["link"], " d/run") || got[".git/HEAD"] != "" || !strings.HasPrefix(got["d"], "d") {
+		t.Errorf("snapshot = %q", got)
+	}
+}

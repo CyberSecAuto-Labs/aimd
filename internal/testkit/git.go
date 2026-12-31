@@ -30,7 +30,10 @@ func Main(m *testing.M) {
 		"GIT_CONFIG_VALUE_0": "0",
 		"GIT_CONFIG_KEY_1":   "maintenance.auto",
 		"GIT_CONFIG_VALUE_1": "false",
-		"GIT_AUTHOR_NAME":    "test", "GIT_AUTHOR_EMAIL": "test@example.com",
+		// Waiting until data is really on the disk only matters if the power fails,
+		// which no test can check.
+		"GIT_TEST_FSYNC":  "0",
+		"GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "test@example.com",
 		"GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@example.com",
 	} {
 		if err := os.Setenv(k, v); err != nil {

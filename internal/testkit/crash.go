@@ -1,0 +1,139 @@
+package testkit
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/CyberSecAuto-Labs/aimd/internal/engine"
+	"github.com/CyberSecAuto-Labs/aimd/internal/lock"
+)
+
+// errCrash stands for aimd being killed. Nothing may clean up after it.
+var errCrash = errors.New("crashed here")
+
+// Crash is an operation to interrupt.
+type Crash struct {
+	// Setup returns a world that is ready for Op.
+	Setup func(t *testing.T) *World
+	Op    func(w *World, e *engine.Engine) error
+	// Between saves something else before Op is tried again.
+	Between func(w *World)
+	// Stopped checks the state right after the interruption, before anything else ran.
+	Stopped func(t *testing.T, w *World, step string)
+	// Check checks the state after the second try.
+	Check func(t *testing.T, w *World, step string)
+}
+
+// AtEveryStep runs Op once to learn its steps. Then, for each step, it starts from a
+// new world, stops Op there, saves something else, tries Op again and checks.
+//
+// The steps are shared out to several processes, each working on one at a time. As
+// goroutines of one process they would start so many git commands at once that the
+// race detector sometimes hangs in one of them.
+func (c Crash) AtEveryStep(t *testing.T) {
+	t.Helper()
+	var steps []string
+	w := c.Setup(t)
+	e := w.Engine()
+	e.Step = func(name string) error {
+		steps = append(steps, name)
+		return nil
+	}
+	if err := c.Op(w, e); err != nil {
+		t.Fatalf("without an interruption: %v", err)
+	}
+	c.Check(t, w, "none")
+	if len(steps) == 0 {
+		t.Fatal("the operation has no steps")
+	}
+
+	if share := os.Getenv(shareVar); share != "" {
+		var mine, of int
+		if _, err := fmt.Sscanf(share, "%d/%d", &mine, &of); err != nil {
+			t.Fatalf("%s=%s: %v", shareVar, share, err)
+		}
+		for i := mine; i < len(steps); i += of {
+			c.atStep(t, i, steps[i])
+		}
+		return
+	}
+	shareOut(t, min(runtime.NumCPU(), 8, len(steps)), len(steps))
+}
+
+const shareVar = "AIMD_TEST_SHARE"
+
+// shareOut runs the current test in n processes, which together do all steps.
+func shareOut(t *testing.T, n, steps int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	out := make([]string, n)
+	failed := make([]error, n)
+	var all sync.WaitGroup
+	for i := range n {
+		all.Go(func() {
+			c := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
+			c.Env = append(os.Environ(), fmt.Sprintf("%s=%d/%d", shareVar, i, n))
+			b, err := c.CombinedOutput()
+			out[i], failed[i] = string(b), err
+		})
+	}
+	all.Wait()
+	done := 0
+	for i := range n {
+		done += strings.Count(out[i], "    --- PASS: "+t.Name()+"/")
+		if failed[i] != nil {
+			t.Errorf("process %d: %v\n%s", i, failed[i], out[i])
+		}
+	}
+	if done != steps && !t.Failed() {
+		t.Errorf("%d of %d steps were tested", done, steps)
+	}
+}
+
+func (c Crash) atStep(t *testing.T, i int, name string) {
+	step := fmt.Sprintf("%02d %s", i, name)
+	t.Run(step, func(t *testing.T) {
+		w := c.Setup(t)
+		e := w.Engine()
+		n := 0
+		e.Step = func(string) error {
+			n++
+			if n > i {
+				return errCrash
+			}
+			return nil
+		}
+		if err := c.Op(w, e); err == nil {
+			t.Fatal("success was reported although the operation was interrupted")
+		}
+		if c.Stopped != nil {
+			c.Stopped(t, w, step)
+		}
+		if c.Between != nil {
+			c.Between(w)
+		}
+		if err := c.Op(w, w.Engine()); err != nil {
+			t.Fatalf("second try: %v", err)
+		}
+		c.Check(t, w, step)
+	})
+}
+
+// HoldLock takes the store lock, as another aimd would, until the test ends.
+func HoldLock(t testing.TB, storeDir string) {
+	t.Helper()
+	h, err := lock.Acquire(storeDir, lock.Exclusive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Release() })
+}
