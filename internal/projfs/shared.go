@@ -297,6 +297,7 @@ func (d *Dir) forgetShared() {
 	if err != nil {
 		return // nothing there; a real problem shows up when it is needed
 	}
+	d.staged = true
 	defer func() { _ = stage.Close() }()
 	names, _ := stage.Readdirnames(-1)
 	for _, name := range names {

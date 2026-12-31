@@ -485,6 +485,7 @@ func (d *Dir) Discard(l Leftover, p history.Proof, verify func(history.Proof) er
 	if err != nil {
 		return err
 	}
+	d.staged = true
 	it := &item{id: l.id, stage: stage}
 	defer it.close()
 	// Look again: an editor may have written to it since.
