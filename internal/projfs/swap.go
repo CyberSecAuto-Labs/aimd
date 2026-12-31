@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -401,6 +402,7 @@ func (d *Dir) Leftovers() ([]Leftover, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w", stage.Name(), err)
 	}
+	slices.Sort(names) // oldest first
 	var found []Leftover
 	for _, name := range names {
 		id, ok := strings.CutPrefix(name, itemPrefix)
