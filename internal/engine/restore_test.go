@@ -51,11 +51,6 @@ func tidy(t *testing.T, w *testkit.World) []string {
 	return where
 }
 
-func headOf(t *testing.T, w *testkit.World) string {
-	t.Helper()
-	return strings.TrimSpace(testkit.Git(t, w.StoreDir(), "rev-parse", "main"))
-}
-
 // onDisk returns the content of every file in the project and in aimd's folder there.
 func onDisk(t *testing.T, w *testkit.World) []string {
 	t.Helper()
@@ -432,6 +427,21 @@ func TestRestoreHiddenBeforeCreated(t *testing.T) {
 	}
 }
 
+func TestRestoreInAFolderThatBecameARepository(t *testing.T) {
+	t.Parallel()
+	for _, step := range []string{"hidden", "swap"} {
+		w := tracked(t)
+		w.Plain.Remove("todo/x")
+		e := during(w, step, func() { testkit.Git(t, w.Plain.Root, "init", "-q") })
+		if _, err := restoreIn(w, e, w.Plain, ""); !errors.Is(err, engine.ErrMoved) {
+			t.Errorf("%s: Restore = %v, want ErrMoved", step, err)
+		}
+		if got := w.Plain.Read("todo/x"); got != "(missing)" {
+			t.Errorf("%s: todo/x = %q", step, got)
+		}
+	}
+}
+
 func TestRestoreFolderKeepsNewer(t *testing.T) {
 	t.Parallel()
 	w := tracked(t)
@@ -662,6 +672,16 @@ func TestRelocateRefuses(t *testing.T) {
 		}
 		if err := relocate(w, &testkit.Folder{Key: "example.com~no~such"}, w.Git.Root); !errors.Is(err, engine.ErrNotTracked) {
 			t.Errorf("unknown project: %v", err)
+		}
+	})
+	t.Run("another worktree of a tracked repository", func(t *testing.T) {
+		t.Parallel()
+		w := tracked(t)
+		testkit.Git(t, w.Git.Root, "commit", "-q", "--allow-empty", "-m", "x")
+		second := filepath.Join(filepath.Dir(w.Git.Root), "second")
+		testkit.Git(t, w.Git.Root, "worktree", "add", "-q", second)
+		if err := relocate(w, w.Plain, second); !errors.Is(err, engine.ErrSecondCopy) {
+			t.Errorf("err = %v, want ErrSecondCopy", err)
 		}
 	})
 	t.Run("old place still exists", func(t *testing.T) {

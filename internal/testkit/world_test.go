@@ -35,6 +35,9 @@ func TestTemplate(t *testing.T) {
 		}
 	}
 	one.WantSaved(one.Git, map[string]string{"a": "2"})
+	if got := one.Contents(one.Git, "a"); !slices.Equal(got, []string{"1", "2"}) {
+		t.Errorf("a was saved with %q", got)
+	}
 	one.WantSaved(one.Plain, map[string]string{"n/c": "2"})
 	two.WantSaved(two.Git, map[string]string{"a": "1"})
 	two.WantSaved(two.Plain, map[string]string{"n/b": "1"})

@@ -13,6 +13,7 @@ import (
 
 // Change is the complete new state of one project.
 type Change struct {
+	Parent        CommitID // the save that Files is based on, "" for none
 	Key           string
 	Info          Info
 	Files         Tree
@@ -28,7 +29,7 @@ func (s *Store) Commit(c Change) (CommitID, bool, error) {
 	if err := checkKey(c.Key); err != nil {
 		return "", false, fmt.Errorf("project key %q: %w", c.Key, err)
 	}
-	parent, err := s.Head()
+	parent, err := s.at(c.Parent)
 	if err != nil {
 		return "", false, err
 	}
@@ -154,6 +155,18 @@ func (s *Store) buildTree(parent CommitID, before, want map[string]entry) (strin
 	}
 	out, err := command{dir: s.dir, args: []string{"write-tree"}, index: index}.run()
 	return strings.TrimSpace(string(out)), err
+}
+
+// at returns the last save, and an error if that is not id.
+func (s *Store) at(id CommitID) (CommitID, error) {
+	head, err := s.Head()
+	if err != nil {
+		return "", err
+	}
+	if head != id {
+		return "", ErrStoreChanged
+	}
+	return head, nil
 }
 
 func (s *Store) commitTree(tree, msg string, parents ...CommitID) (CommitID, error) {

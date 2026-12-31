@@ -51,7 +51,7 @@ type restoring struct {
 // Restore puts saved files back. Whatever it replaces is saved first, and a problem
 // that can be known beforehand stops it before anything changes.
 func (e *Engine) Restore(p Project, req RestoreRequest) (RestoreReport, error) {
-	s, err := e.begin(p.Root)
+	s, err := e.begin(p)
 	if err != nil {
 		return RestoreReport{}, err
 	}
@@ -86,6 +86,9 @@ func (w *restoring) run(req RestoreRequest) error {
 	if err := w.backUp(); err != nil {
 		return err
 	}
+	if err := w.unchanged(); err != nil {
+		return fmt.Errorf("the project changed meanwhile: %w", err)
+	}
 	w.dir.Guard = w.hidden
 	for _, p := range slices.Sorted(maps.Keys(w.replace)) {
 		if err := w.replaceOne(p); err != nil {
@@ -101,7 +104,9 @@ func (w *restoring) run(req RestoreRequest) error {
 	if err := w.searchable(); err != nil {
 		return err
 	}
-	w.r.Push, w.r.PushProblem, err = w.publish()
+	out := Report{Commit: w.head}
+	err = w.publish(&out)
+	w.r.Push, w.r.PushProblem = out.Push, out.PushProblem
 	return err
 }
 
@@ -323,6 +328,9 @@ func (w *restoring) hideTargets() error {
 // hidden checks one file again right before it is put into the project.
 func (w *restoring) hidden(p string) error {
 	if !w.p.Git {
+		if isRoot(w.p.Root) {
+			return movedTo(w.p.Root, "the folder has become a git repository")
+		}
 		return nil
 	}
 	visible, err := hide.Check(w.p.Root, []string{p})

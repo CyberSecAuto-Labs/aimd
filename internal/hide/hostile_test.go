@@ -128,6 +128,134 @@ func TestSearchFileCreatedMeanwhile(t *testing.T) {
 	}
 }
 
+// The same, when aimd's own file was there before.
+func TestSearchFileReplacedMeanwhile(t *testing.T) {
+	t.Parallel()
+	r := newRepo(t)
+	r.apply(rulesFor("notes/"))
+	rules := rulesFor("notes/")
+	rules.Closed = []string{"notes/.env"}
+	once := false
+	w, err := r.tryWhile(rules, func(int) {
+		if !once {
+			once = true
+			r.write(".ignore", "mine\n")
+		}
+	})
+	if err != nil || len(w) != 1 {
+		t.Errorf("Apply = %q, %v; want a warning", w, err)
+	}
+	if got := r.read(".ignore"); got != "mine\n" {
+		t.Errorf(".ignore = %q", got)
+	}
+	if got := testkit.WouldAdd(t, r.root); !slices.Equal(got, []string{".ignore"}) {
+		t.Errorf("the project's own .ignore must stay visible; git add -A stages %q", got)
+	}
+}
+
+// aimd's .ignore names private files, so git must never see it.
+func TestSearchFileIsHiddenFirst(t *testing.T) {
+	t.Parallel()
+	t.Run("the project's own one disappears", func(t *testing.T) {
+		t.Parallel()
+		r := newRepo(t)
+		r.write(".ignore", "mine\n")
+		d := r.open()
+		defer func() { _ = d.Close() }()
+		if err := hide.FromGit(d, rulesFor("notes/")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(r.root, ".ignore")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hide.Searchable(d, rulesFor("notes/")); err != nil {
+			t.Fatal(err)
+		}
+		if got := testkit.WouldAdd(t, r.root); len(got) != 0 {
+			t.Errorf("git add -A stages %q", got)
+		}
+	})
+	t.Run("a rule cancels the hiding", func(t *testing.T) {
+		t.Parallel()
+		for _, before := range []bool{false, true} {
+			r := newRepo(t)
+			if before {
+				r.apply(rulesFor("notes/"))
+			}
+			r.write(".gitignore", "!/.ignore\n")
+			rules := rulesFor("notes/")
+			rules.Partial = true
+			if w := r.apply(rules); len(w) != 1 {
+				t.Errorf("warnings = %q", w)
+			}
+			if got := testkit.WouldAdd(t, r.root); !slices.Equal(got, []string{".gitignore"}) {
+				t.Errorf("git add -A stages %q", got)
+			}
+		}
+	})
+	t.Run("nothing is tracked any more", func(t *testing.T) {
+		t.Parallel()
+		r := newRepo(t)
+		r.apply(rulesFor("notes/"))
+		check := func(int) {
+			if got := testkit.WouldAdd(t, r.root); len(got) != 0 {
+				t.Errorf("git add -A stages %q", got)
+			}
+		}
+		if _, err := r.tryWhile(rulesFor(), check); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.read(".git/info/exclude"); !r.missing(".ignore") || strings.Contains(got, "/.ignore") {
+			t.Errorf("something is left; exclude = %q", got)
+		}
+	})
+}
+
+func TestTrackedPathRenamedInCaseOnly(t *testing.T) {
+	t.Parallel()
+	onlyMac(t)
+	r := newRepo(t)
+	rules := rulesFor("Été/", "Ärger.md")
+	rules.Closed = []string{"Été/closed"}
+	for _, name := range []string{"Été/a", "Été/closed", "Ärger.md"} {
+		r.write(name, word)
+	}
+	r.apply(rules)
+	for from, to := range map[string]string{"Été": "été", "Ärger.md": "ärger.md"} {
+		if err := os.Rename(filepath.Join(r.root, from), filepath.Join(r.root, to)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.apply(rules)
+	if got := testkit.WouldAdd(t, r.root); len(got) != 0 {
+		t.Errorf("git add -A stages %q", got)
+	}
+	if got := testkit.Search(t, r.root, word); len(got) != 2 {
+		t.Errorf("search finds %q", got)
+	}
+}
+
+func TestTrackedFolderBecameASymlink(t *testing.T) {
+	t.Parallel()
+	r := newRepo(t)
+	r.write("notes/a", word)
+	r.write("d/e/f", word)
+	r.write("src/a", "public")
+	r.apply(rulesFor("notes/", "d/e/"))
+	for _, name := range []string{"notes", "d"} {
+		if err := os.RemoveAll(filepath.Join(r.root, name)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("src", filepath.Join(r.root, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.apply(rulesFor("notes/", "d/e/"))
+	if got := testkit.WouldAdd(t, r.root); !slices.Equal(got, []string{"d", "src/a"}) {
+		t.Errorf("git add -A stages %q", got)
+	}
+}
+
 func TestSearchFileInProjectGit(t *testing.T) {
 	t.Parallel()
 	r := newRepo(t)

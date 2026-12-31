@@ -35,7 +35,7 @@ type Report struct {
 
 // Save saves the tracked files of a project. verb is recorded with the save.
 func (e *Engine) Save(p Project, verb string) (Report, error) {
-	s, err := e.begin(p.Root)
+	s, err := e.begin(p)
 	if err != nil {
 		return Report{Project: p}, err
 	}
@@ -77,8 +77,8 @@ func (s *session) save(info history.Info, verb string, partial bool) (Report, er
 	if err != nil {
 		return r, fmt.Errorf("reading the tracked files: %w", err)
 	}
-	if err := s.dir.StillThere(); err != nil {
-		return r, fmt.Errorf("the project changed meanwhile: %w", err)
+	if err := s.recheck(&r, both, partial); err != nil {
+		return r, err
 	}
 	if err := s.e.step("record"); err != nil {
 		return r, err
@@ -100,7 +100,7 @@ func (s *session) save(info history.Info, verb string, partial bool) (Report, er
 
 // commit records files as the last save of the project.
 func (s *session) commit(info history.Info, files history.Tree, verb string) (made bool, err error) {
-	change := history.Change{Key: s.p.Key, Info: info, Files: files, Verb: verb, Machine: s.e.Machine}
+	change := history.Change{Parent: s.head, Key: s.p.Key, Info: info, Files: files, Verb: verb, Machine: s.e.Machine}
 	at, made, err := s.e.Store.Commit(change)
 	if err == nil && !made && verb != backupVerb {
 		// The same files as in a backup, but now they are the last save.
@@ -115,6 +115,27 @@ func (s *session) commit(info history.Info, files history.Tree, verb string) (ma
 	}
 	s.head, s.info, s.files = at, info, files
 	return made, s.e.step("committed")
+}
+
+// recheck makes sure that the project and what git sees of it are still what they
+// were before the files were read, which can take a while.
+func (s *session) recheck(r *Report, tracked []history.Tracked, partial bool) error {
+	if err := errors.Join(s.dir.StillThere(), s.unchanged()); err != nil {
+		return fmt.Errorf("the project changed meanwhile: %w", err)
+	}
+	err := hide.Verify(s.dir, tracked)
+	var visible *hide.VisibleError
+	if !errors.As(err, &visible) {
+		r.Visible = nil
+		if err != nil {
+			return fmt.Errorf("checking what git sees: %w", err)
+		}
+		return nil
+	}
+	if r.Visible = visible.Paths; partial {
+		return nil
+	}
+	return errors.Join(err, s.hide(&Report{}, s.info.Tracked, true))
 }
 
 // finish does what can be done again at any time after a save.
@@ -134,25 +155,25 @@ func (s *session) finish(r *Report, info history.Info, hidden []history.Tracked)
 			return fmt.Errorf("saved, but looking into the project's git failed: %w", err)
 		}
 	}
-	r.Push, r.PushProblem, err = s.publish()
-	return err
+	return s.publish(r)
 }
 
 // publish refreshes the readable copies and pushes.
-func (s *session) publish() (state history.PushState, problem string, err error) {
+func (s *session) publish(r *Report) (err error) {
 	if err := s.e.step("copies"); err != nil {
-		return state, "", err
+		return err
 	}
 	if err := s.e.Store.RefreshCopies(); err != nil {
-		return state, "", fmt.Errorf("saved, but: %w", err)
+		return fmt.Errorf("saved, but: %w", err)
 	}
 	if err := s.e.step("push"); err != nil {
-		return state, "", err
+		return err
 	}
-	if state, err = s.e.Store.Push(); err != nil {
-		return state, "", fmt.Errorf("saved, but not pushed: %w", err)
+	if r.Push, err = s.e.Store.Push(r.Commit); err != nil {
+		return fmt.Errorf("saved, but not pushed: %w", err)
 	}
-	return state, s.e.Store.PushProblem(), s.e.step("done")
+	r.PushProblem = s.e.Store.PushProblem()
+	return s.e.step("done")
 }
 
 // hide hides paths from git and notes those that stay visible, if that is allowed.

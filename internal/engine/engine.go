@@ -5,12 +5,14 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/CyberSecAuto-Labs/aimd/internal/capture"
 	"github.com/CyberSecAuto-Labs/aimd/internal/history"
 	"github.com/CyberSecAuto-Labs/aimd/internal/home"
 	"github.com/CyberSecAuto-Labs/aimd/internal/lock"
+	"github.com/CyberSecAuto-Labs/aimd/internal/project"
 	"github.com/CyberSecAuto-Labs/aimd/internal/projfs"
 )
 
@@ -64,18 +66,20 @@ type session struct {
 	release func()
 }
 
-// begin takes the lock, then finds the project at path as it is now. The rest of
-// the command works on that folder, even if another one takes its place.
-func (e *Engine) begin(path string) (*session, error) {
+// begin takes the lock, then looks at the project again, which may have changed since
+// ProjectFor returned it. The rest of the command works on that folder, even if
+// another one takes its place.
+func (e *Engine) begin(p Project) (*session, error) {
 	s, err := e.enter()
 	if err != nil {
 		return nil, err
 	}
-	if s.p, _, err = e.find(path, s.record); err == nil {
+	s.p = p
+	if err = s.unchanged(); err == nil {
 		err = s.open()
 	}
 	if err == nil {
-		err = s.checkFolder()
+		err = errors.Join(s.checkFolder(), s.checkCopies())
 	}
 	if err != nil {
 		s.end()
@@ -112,6 +116,19 @@ func (e *Engine) enter() (_ *session, err error) {
 	return s, nil
 }
 
+// unchanged returns an error if the folder s.p is not the same project any more.
+func (s *session) unchanged() error {
+	now, _, err := find(s.p.Root, true, s.record)
+	if err != nil {
+		return err
+	}
+	if now.Key != s.p.Key || now.Root != s.p.Root || now.Git != s.p.Git {
+		return movedTo(s.p.Root, "another project is there now")
+	}
+	s.p = now
+	return nil
+}
+
 // open opens the folder of the project s.p and loads its last save.
 func (s *session) open() (err error) {
 	if err := s.e.checkPlace(s.p.Root); err != nil {
@@ -126,13 +143,64 @@ func (s *session) open() (err error) {
 	default:
 		s.inStore = true
 	}
-	if s.p.RemoteURL != "" {
-		s.info.RemoteURL = s.p.RemoteURL
+	if err := s.keepRemote(); err != nil {
+		return err
 	}
 	if s.dir, err = projfs.Open(s.p.Root, s.p.gitDir); err != nil {
 		return fmt.Errorf("opening the project: %w", err)
 	}
 	s.dir.Step, s.dir.Now = s.e.Step, s.e.now
+	return nil
+}
+
+// keepRemote makes sure that a project keeps the first remote it had. The key alone
+// does not tell, if the project was tracked before it had one.
+func (s *session) keepRemote() error {
+	if s.p.RemoteURL == "" {
+		return nil
+	}
+	if s.info.RemoteURL != "" {
+		first, err := project.DeriveKey(s.info.RemoteURL)
+		if err != nil {
+			return fmt.Errorf("the project's remote: %w", err)
+		}
+		now, err := project.DeriveKey(s.p.RemoteURL)
+		if err != nil {
+			return fmt.Errorf("the remote of %s: %w", s.p.Root, err)
+		}
+		if now != first {
+			return movedTo(s.p.Root, "the repository there belongs to "+s.p.RemoteURL+" now")
+		}
+	}
+	s.info.RemoteURL = s.p.RemoteURL
+	return nil
+}
+
+// checkCopies refuses a first track if the repository is known under the key it had
+// before it got its remote.
+func (s *session) checkCopies() error {
+	if s.inStore || s.p.RemoteURL == "" {
+		return nil
+	}
+	for key, place := range s.record.Projects {
+		if key == s.p.Key || !place.Git || !strings.HasPrefix(key, "local~") {
+			continue
+		}
+		info, _, err := s.e.Store.Load(s.head, key)
+		if errors.Is(err, history.ErrNothingSaved) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("the private store: %w", err)
+		}
+		if first, err := project.DeriveKey(info.RemoteURL); err != nil || first != s.p.Key {
+			continue
+		}
+		if exists(place.Path) {
+			return secondCopy(place)
+		}
+		return movedTo(s.p.Root, "it was at "+place.Path)
+	}
 	return nil
 }
 

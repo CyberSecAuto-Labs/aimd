@@ -3,7 +3,10 @@ package hide
 import (
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,20 +20,47 @@ import (
 // not prove anything, since the project's .gitignore files can cancel it. Paths
 // need not exist.
 func Check(root string, paths []string) (visible []string, err error) {
-	for _, p := range paths {
-		// Quiet mode, one path at a time: with -v, git also reports the rules that
-		// cancel hiding as a match.
-		_, err := git(root, nil, "check-ignore", "-q", "--no-index", "--", literal(p))
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+	// Git never looks behind a symlink.
+	paths = slices.DeleteFunc(slices.Clone(paths), func(p string) bool { return behindLink(root, p) })
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	spelled, err := gitSpelling(root, paths)
+	if err != nil {
+		return nil, err
+	}
+	var in strings.Builder
+	for _, p := range spelled {
+		in.WriteString(literal(p) + "\x00")
+	}
+	out, err := git(root, []byte(in.String()), "check-ignore", "--no-index", "-v", "-n", "-z", "--stdin")
+	var exit *exec.ExitError
+	if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1) {
+		return nil, err
+	}
+	// For each path: file, line and text of the rule that decides, and the path.
+	answers := fields(out)
+	if len(answers) != 4*len(paths) {
+		return nil, fmt.Errorf("git answered with %d fields for %d paths", len(answers), len(paths))
+	}
+	for i, p := range paths {
+		if rule := answers[4*i+2]; rule == "" || strings.HasPrefix(rule, "!") {
 			visible = append(visible, p)
-			continue
-		}
-		if err != nil {
-			return nil, err
 		}
 	}
 	return visible, nil
+}
+
+// behindLink reports whether p leads through a symlink. "notes/" does if notes is one.
+func behindLink(root, p string) bool {
+	for i, c := range p {
+		if c == '/' {
+			if fi, err := os.Lstat(filepath.Join(root, p[:i])); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // literal protects a path that starts with a colon, which has a meaning to Git.

@@ -2,8 +2,10 @@ package engine_test
 
 import (
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -29,6 +31,9 @@ func tracked(t *testing.T) *testkit.World {
 	t.Helper()
 	return trackedWorld.New(t)
 }
+
+// trackedFiles is what tracked saved of the Git project.
+var trackedFiles = files{"AGENTS.md": "agents 1", "notes/a": "a 1", "notes/b": "b 1"}
 
 var trackedWorld = testkit.Template{Build: func(w *testkit.World) {
 	w.Git.Write("AGENTS.md", "agents 1")
@@ -98,12 +103,24 @@ func TestSaveCrashEverywhere(t *testing.T) {
 			w.Plain.Write("todo/x", "x 2")
 			return w
 		},
-		Op:      save,
-		Between: func(w *testkit.World) { w.Save(w.Plain) },
-		Check: func(t *testing.T, w *testkit.World, _ string) {
-			w.WantSaved(w.Git, want)
+		Op: save,
+		Stopped: func(t *testing.T, w *testkit.World, _ string) {
+			if got := w.Saved(w.Git); !maps.Equal(got, want) && !maps.Equal(got, trackedFiles) {
+				t.Errorf("half a save: %q", got)
+			}
+			w.WantSaved(w.Plain, files{"todo/x": "x 1"})
+		},
+		Between: func(w *testkit.World) {
+			before := w.Saved(w.Git)
 			w.Save(w.Plain)
+			w.WantSaved(w.Git, before)
 			w.WantSaved(w.Plain, files{"todo/x": "x 2"})
+		},
+		Check: func(t *testing.T, w *testkit.World, step string) {
+			w.WantSaved(w.Git, want)
+			if step != "none" {
+				w.WantSaved(w.Plain, files{"todo/x": "x 2"})
+			}
 			if n := strings.Count(testkit.Git(t, w.StoreDir(), "log", "--format=%s", "main"), "save: app"); n != 1 {
 				t.Errorf("saved %d times, want once", n)
 			}
@@ -144,10 +161,24 @@ func TestTrackCrashEverywhere(t *testing.T) {
 // projectChanges are the differences aimd made besides its own two blocks and the
 // hidden folder in which the old versions of those files stay for a day.
 func projectChanges(before, after map[string]string) []string {
-	return slices.DeleteFunc(testkit.Diff(before, after), func(d string) bool {
-		return strings.HasPrefix(d, ".git/info/exclude: ") || strings.HasPrefix(d, ".ignore: ") ||
-			strings.HasPrefix(d, ".git/aimd") || strings.HasPrefix(d, ".aimd-restore")
+	return slices.DeleteFunc(testkit.Diff(withoutBlocks(before), withoutBlocks(after)), func(d string) bool {
+		return strings.HasPrefix(d, ".git/aimd") || strings.HasPrefix(d, ".aimd-restore")
 	})
+}
+
+var block = regexp.MustCompile(`(?s)\n*# >>> aimd.*# <<< aimd files\n`)
+
+func withoutBlocks(snapshot map[string]string) map[string]string {
+	out := maps.Clone(snapshot)
+	for _, name := range []string{".git/info/exclude", ".ignore"} {
+		if s, ok := out[name]; ok {
+			s = strings.TrimRight(block.ReplaceAllString(s, ""), "\n")
+			if out[name] = s; name == ".ignore" && !strings.Contains(s, "\n") && strings.HasSuffix(s, " ") {
+				delete(out, name) // aimd made it, with nothing else in it
+			}
+		}
+	}
+	return out
 }
 
 func TestSaveNeverTouchesProject(t *testing.T) {
@@ -164,6 +195,12 @@ func TestSaveNeverTouchesProject(t *testing.T) {
 		f.Write("odd/.env", "SECRET=1")
 		if err := os.Mkdir(filepath.Join(f.Root, "odd/empty"), 0o711); err != nil {
 			t.Fatal(err)
+		}
+		if f == w.Git {
+			f.Write(".git/info/exclude", f.Read(".git/info/exclude")+"/mine\n")
+			if err := os.Chmod(filepath.Join(f.Root, ".git/info/exclude"), 0o640); err != nil {
+				t.Fatal(err)
+			}
 		}
 		before := f.Snapshot()
 		w.Track(f, "odd")
@@ -259,14 +296,25 @@ func TestSaveOfflineThenPushes(t *testing.T) {
 	}
 }
 
+// leaves presses Ctrl-C at every question.
+type leaves struct{ asked []string }
+
+func (l *leaves) Secret(p string) (save, answered bool) {
+	l.asked = append(l.asked, p)
+	return true, false
+}
+func (*leaves) Deletions([]string) (record, answered bool) { return true, false }
+
 func TestInterruptedQuestion(t *testing.T) {
 	t.Parallel()
 	w := tracked(t)
 	w.Git.Write("notes/.env", "TOKEN")
 	w.Git.Write("notes/a", "a 2")
-	r := w.Save(w.Git) // nobody answers
-	if len(r.Result.Held) != 1 {
-		t.Errorf("held = %v", r.Result.Held)
+	ask := &leaves{}
+	w.Ask = ask
+	r := w.Save(w.Git)
+	if len(r.Result.Held) != 1 || !slices.Equal(ask.asked, []string{"notes/.env"}) {
+		t.Errorf("held = %v, asked about %q", r.Result.Held, ask.asked)
 	}
 	w.WantSaved(w.Git, files{"AGENTS.md": "agents 1", "notes/a": "a 2", "notes/b": "b 1"})
 	for name, content := range w.Git.Snapshot() {

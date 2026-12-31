@@ -44,7 +44,7 @@ func (e *Engine) Relocate(key, newRoot string) (Project, error) {
 
 // at describes the folder root, whatever is recorded about it.
 func at(root string) (Project, error) {
-	dir, rest, err := resolve(root)
+	dir, rest, err := resolve(root, true)
 	if err != nil {
 		return Project{}, err
 	}
@@ -82,6 +82,9 @@ func (s *session) mayBecome(p Project, key string) error {
 		if sameFolder(place.Path, p.Root) {
 			return fmt.Errorf("%s is already the project %s", p.Root, other)
 		}
+		if sharesGit(place, &p) {
+			return secondCopy(place)
+		}
 		if _, err := inside(place.Path, p.Root, ""); err == nil && !place.Git && !p.Git {
 			return fmt.Errorf("%s is inside the project %s", p.Root, other)
 		}
@@ -94,7 +97,7 @@ func (s *session) mayBecome(p Project, key string) error {
 		}
 		if inode(now) != place.Ino {
 			if fi, err := os.Stat(place.Path); err == nil && inode(fi) == place.Ino {
-				return fmt.Errorf("%w at %s; aimd supports one copy per machine", ErrSecondCopy, place.Path)
+				return secondCopy(place)
 			}
 		} else if p.RemoteURL == "" {
 			return nil // the very same folder, which lost its remote or its repository

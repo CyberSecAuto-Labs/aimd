@@ -91,7 +91,11 @@ func (f *fixture) prove(rel, content string) history.Proof {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	at, _, err := f.store.Commit(history.Change{Key: key, Files: history.Tree{rel: {Blob: id}}, Verb: "save", Machine: "m"})
+	last, err := f.store.Head()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	at, _, err := f.store.Commit(history.Change{Parent: last, Key: key, Files: history.Tree{rel: {Blob: id}}, Verb: "save", Machine: "m"})
 	if err != nil {
 		f.t.Fatal(err)
 	}

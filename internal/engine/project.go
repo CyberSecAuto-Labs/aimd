@@ -6,10 +6,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/CyberSecAuto-Labs/aimd/internal/home"
 	"github.com/CyberSecAuto-Labs/aimd/internal/project"
+	"github.com/CyberSecAuto-Labs/aimd/internal/projfs"
 )
 
 // Project is a folder whose files are tracked: a Git repository, or a plain folder.
@@ -28,15 +30,25 @@ func (e *Engine) ProjectFor(path string) (Project, string, error) {
 	if err != nil {
 		return Project{}, "", fmt.Errorf("loading what aimd knows about this machine: %w", err)
 	}
-	return e.find(path, r)
+	return find(path, true, r)
+}
+
+// Locate is ProjectFor for the path of a tracked file or folder. If that is a
+// symlink, it is the link itself that is meant, also when it leads to a project.
+func (e *Engine) Locate(path string) (Project, string, error) {
+	r, err := home.LoadRecord(e.Home)
+	if err != nil {
+		return Project{}, "", fmt.Errorf("loading what aimd knows about this machine: %w", err)
+	}
+	return find(path, false, r)
 }
 
 func movedTo(root, why string) error {
 	return fmt.Errorf("%w: %s; run `aimd relocate` in %s if this is the project", ErrMoved, why, root)
 }
 
-func (e *Engine) find(path string, r *home.Record) (Project, string, error) {
-	dir, rest, err := resolve(path)
+func find(path string, follow bool, r *home.Record) (Project, string, error) {
+	dir, rest, err := resolve(path, follow)
 	if err != nil {
 		return Project{}, "", err
 	}
@@ -46,6 +58,11 @@ func (e *Engine) find(path string, r *home.Record) (Project, string, error) {
 	}
 	key, place, recorded := nearest(r, dir)
 	if repo == nil {
+		if !recorded {
+			if err := movedHere(r, dir); err != nil {
+				return Project{}, "", err
+			}
+		}
 		return plain(dir, rest, key, place, recorded)
 	}
 
@@ -83,7 +100,7 @@ func plain(dir, rest, key string, place home.Place, recorded bool) (Project, str
 		}
 		return p, rel, err
 	}
-	root, _, err := resolve(".")
+	root, _, err := resolve(".", true)
 	if err != nil {
 		return Project{}, "", err
 	}
@@ -95,6 +112,22 @@ func plain(dir, rest, key string, place home.Place, recorded bool) (Project, str
 	return p, rel, nil
 }
 
+// movedHere returns an error if dir is in a plain project that was moved.
+func movedHere(r *home.Record, dir string) error {
+	for ; dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+		fi, err := os.Stat(dir)
+		if err != nil {
+			return fmt.Errorf("finding the project: %w", err)
+		}
+		for _, place := range r.Projects {
+			if !place.Git && place.Ino == inode(fi) && !exists(place.Path) {
+				return movedTo(dir, "it was at "+place.Path)
+			}
+		}
+	}
+	return nil
+}
+
 // elsewhere returns an error if the project is recorded at another folder.
 func elsewhere(r *home.Record, p *Project) error {
 	for key, place := range r.Projects {
@@ -103,20 +136,41 @@ func elsewhere(r *home.Record, p *Project) error {
 			return movedTo(p.Root, "it was at "+place.Path)
 		}
 	}
+	// Linked worktrees share the file that hides things from git, so each would
+	// undo what the other one hid.
+	for _, place := range r.Projects {
+		if sharesGit(place, p) {
+			return secondCopy(place)
+		}
+	}
 	place, ok := r.Projects[p.Key]
 	if !ok {
 		return nil
 	}
 	if fi, err := os.Stat(place.Path); err == nil && inode(fi) == place.Ino {
-		return fmt.Errorf("%w at %s; aimd supports one copy per machine", ErrSecondCopy, place.Path)
+		return secondCopy(place)
 	}
 	return movedTo(p.Root, "it was at "+place.Path)
 }
 
-// resolve returns the nearest folder that exists for path, without symlinks, and
-// what is left of the path below it. A symlink at the end of path is kept as a
-// name, unless it leads to the root of a project.
-func resolve(path string) (dir, rest string, err error) {
+// sharesGit reports whether p is another checkout of the repository at place.
+func sharesGit(place home.Place, p *Project) bool {
+	if !place.Git || !p.Git || !exists(place.Path) {
+		return false
+	}
+	other, err := project.At(place.Path)
+	return err == nil && sameFolder(other.GitDir, p.gitDir)
+}
+
+func secondCopy(place home.Place) error {
+	return fmt.Errorf("%w at %s; aimd supports one copy per machine", ErrSecondCopy, place.Path)
+}
+
+// resolve returns the nearest folder that exists for path, without symlinks and as
+// it is spelled on disk, and what is left of the path below it. A symlink at the end
+// of path is kept as a name, unless follow is set and it leads to the root of a
+// repository.
+func resolve(path string, follow bool) (dir, rest string, err error) {
 	full, err := filepath.Abs(path)
 	if err != nil {
 		return "", "", fmt.Errorf("finding %s: %w", path, err)
@@ -125,8 +179,8 @@ func resolve(path string) (dir, rest string, err error) {
 	link := err == nil && fi.Mode()&fs.ModeSymlink != 0
 	if link && path != "." {
 		to, err := filepath.EvalSymlinks(full)
-		if err != nil || !isRoot(to) {
-			dir, rest, err := resolve(filepath.Dir(full))
+		if err != nil || !follow || !isRoot(to) {
+			dir, rest, err := resolve(filepath.Dir(full), true)
 			return dir, filepath.Join(rest, filepath.Base(full)), err
 		}
 	}
@@ -134,7 +188,7 @@ func resolve(path string) (dir, rest string, err error) {
 		at, err := filepath.EvalSymlinks(dir)
 		if err == nil {
 			if fi, err := os.Stat(at); err == nil && fi.IsDir() {
-				return at, rest, nil
+				return onDisk(at), rest, nil
 			}
 		} else if !errors.Is(err, fs.ErrNotExist) && !strings.Contains(err.Error(), "not a directory") {
 			return "", "", fmt.Errorf("finding %s: %w", path, err)
@@ -143,6 +197,40 @@ func resolve(path string) (dir, rest string, err error) {
 			return "", "", fmt.Errorf("finding %s: %w", path, fs.ErrNotExist)
 		}
 		rest = filepath.Join(filepath.Base(dir), rest)
+	}
+}
+
+// onDisk returns the folder dir as it is spelled on disk. On macOS it is also found
+// under other spellings, which would look like another folder here.
+func onDisk(dir string) string {
+	up, name := filepath.Dir(dir), filepath.Base(dir)
+	if up == dir || !projfs.FoldsNames {
+		return dir
+	}
+	up = onDisk(up)
+	asGiven := filepath.Join(up, name)
+	entries, err := os.ReadDir(up)
+	if err != nil || slices.ContainsFunc(entries, func(e fs.DirEntry) bool { return e.Name() == name }) {
+		return asGiven
+	}
+	for _, e := range entries {
+		if p := filepath.Join(up, e.Name()); projfs.Fold(e.Name()) == projfs.Fold(name) && sameFolder(p, asGiven) {
+			return p
+		}
+	}
+	return asGiven
+}
+
+// contains reports whether inner is the folder outer or below it, whatever their
+// spelling.
+func contains(outer, inner string) bool {
+	for ; ; inner = filepath.Dir(inner) {
+		if sameFolder(outer, inner) {
+			return true
+		}
+		if inner == filepath.Dir(inner) {
+			return false
+		}
 	}
 }
 
@@ -207,9 +295,7 @@ func (e *Engine) checkPlace(root string) error {
 			}
 			return fmt.Errorf("finding %s: %w", own, err)
 		}
-		_, within := inside(at, root, "")
-		_, around := inside(root, at, "")
-		if within == nil || around == nil {
+		if contains(at, root) || contains(root, at) {
 			return refuse("it overlaps with aimd's own folder " + own)
 		}
 	}

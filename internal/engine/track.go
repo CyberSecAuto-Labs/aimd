@@ -17,19 +17,19 @@ func (e *Engine) Track(paths []string) (Report, error) {
 	if len(paths) == 0 {
 		return Report{}, errors.New("no path given")
 	}
-	var root string
+	var in Project
 	var rels []string
 	for _, given := range paths {
-		p, rel, err := e.ProjectFor(given)
+		p, rel, err := e.Locate(given)
 		if err != nil {
 			return Report{Project: p}, err
 		}
-		if root != "" && p.Root != root {
+		if in.Root != "" && p.Root != in.Root {
 			return Report{Project: p}, fmt.Errorf("%s is in another project than %s; track them one after the other", given, paths[0])
 		}
-		root, rels = p.Root, append(rels, rel)
+		in, rels = p, append(rels, rel)
 	}
-	s, err := e.begin(root)
+	s, err := e.begin(in)
 	if err != nil {
 		return Report{}, err
 	}
@@ -116,11 +116,11 @@ func (s *session) refuseName(rel string) error {
 // they are, and their saved versions stay in the history. A path inside a tracked
 // folder stays hidden from git, since git cannot show a part of a hidden folder.
 func (e *Engine) Untrack(given string) (Report, error) {
-	p, rel, err := e.ProjectFor(given)
+	p, rel, err := e.Locate(given)
 	if err != nil {
 		return Report{Project: p}, err
 	}
-	s, err := e.begin(p.Root)
+	s, err := e.begin(p)
 	if err != nil {
 		return Report{Project: p}, err
 	}
@@ -136,18 +136,32 @@ func (e *Engine) Untrack(given string) (Report, error) {
 	info.Tracked = slices.DeleteFunc(slices.Clone(info.Tracked), func(t history.Tracked) bool { return rel == "" || under(t.Path, rel) })
 	inFolder := len(info.Tracked) == before && covered(info, rel) &&
 		!slices.ContainsFunc(info.Except, func(x string) bool { return under(rel, x) })
+	if len(info.Tracked) == before && !inFolder {
+		return s.finishUntrack(given)
+	}
 	info.Except = slices.DeleteFunc(slices.Clone(info.Except), func(x string) bool {
 		return !covered(info, x) || (inFolder && under(x, rel))
 	})
 	if inFolder {
 		info.Except = append(info.Except, rel)
 	}
-	// Also when it is not tracked: an earlier try may have been stopped half-way.
-	r, err := s.save(info, "untrack", true)
-	if err == nil && !inFolder && len(info.Tracked) == before {
-		err = fmt.Errorf("%s: %w", given, ErrNotTracked)
+	return s.save(info, "untrack", true)
+}
+
+// finishUntrack reports that a path is not tracked. An earlier try may have been
+// stopped right after it recorded that, so this does what came next, without saving
+// anything.
+func (s *session) finishUntrack(given string) (Report, error) {
+	r := Report{Project: s.p, Commit: s.head}
+	if err := s.hide(&r, s.info.Tracked, true); err != nil {
+		return r, err
 	}
-	return r, err
+	if len(s.info.Tracked) == 0 {
+		if _, err := hide.Searchable(s.dir, hide.Rules{}); err != nil {
+			return r, fmt.Errorf("removing the rules for search: %w", err)
+		}
+	}
+	return r, errors.Join(fmt.Errorf("%s: %w", given, ErrNotTracked), s.publish(&r))
 }
 
 // covered reports whether rel is tracked or inside a tracked folder.

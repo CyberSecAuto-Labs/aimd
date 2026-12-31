@@ -19,7 +19,7 @@ const backupVerb = "backup"
 // the last moment, and deletes what is a day old and saved. It returns what it could
 // not save. Every command that writes does this first.
 func (e *Engine) Tidy(p Project) ([]projfs.Leftover, error) {
-	s, err := e.begin(p.Root)
+	s, err := e.begin(p)
 	if err != nil {
 		return nil, err
 	}
