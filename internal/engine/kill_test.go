@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/CyberSecAuto-Labs/aimd/internal/engine"
 	"github.com/CyberSecAuto-Labs/aimd/internal/testkit"
@@ -51,7 +52,7 @@ func killed(t *testing.T, order string) {
 	e.Step = func(name string) error {
 		if name == f[1] {
 			_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
-			select {} // until the signal arrives
+			time.Sleep(time.Minute) // until the signal arrives; without a timer, Go may call it a deadlock
 		}
 		return nil
 	}
