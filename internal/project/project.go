@@ -11,6 +11,9 @@ type Info struct {
 	RemoteURL string
 	// Key is the filesystem-safe identifier derived from RemoteURL or Root.
 	Key string
+	// GitDir is the folder with the repository's own files, such as info/exclude.
+	// Linked worktrees share it. Only At sets it.
+	GitDir string
 }
 
 // ErrNoRemote is returned by FetchRemoteURL when the repository has no "origin" remote.
