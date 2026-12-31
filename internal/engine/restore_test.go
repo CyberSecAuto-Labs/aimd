@@ -1,8 +1,8 @@
 package engine_test
 
 import (
+	"encoding/json"
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -51,30 +51,66 @@ func tidy(t *testing.T, w *testkit.World) []string {
 	return where
 }
 
-// onDisk returns the content of every file in the project and in aimd's folder there.
-func onDisk(t *testing.T, w *testkit.World) []string {
+// copies returns what earlier restores displaced and aimd still keeps, by project path.
+func copies(t *testing.T, w *testkit.World) map[string][]string {
 	t.Helper()
-	var found []string
-	err := filepath.WalkDir(w.Git.Root, func(p string, d fs.DirEntry, err error) error {
-		if err == nil && d.Type().IsRegular() && (!strings.Contains(p, "/.git/") || strings.Contains(p, "/.git/aimd/")) {
-			b, err := os.ReadFile(p)
-			if err != nil {
-				return err //nolint:wrapcheck // a test
-			}
-			found = append(found, string(b))
-		}
-		return err
-	})
+	found := map[string][]string{}
+	items, err := filepath.Glob(filepath.Join(w.Git.Root, ".git/aimd/restore-*/note.json"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, item := range items {
+		var note struct{ Path string }
+		b, err := os.ReadFile(item)
+		if err == nil {
+			err = json.Unmarshal(b, &note)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"content", "content.going"} {
+			if b, err := os.ReadFile(filepath.Join(filepath.Dir(item), name)); err == nil {
+				found[note.Path] = append(found[note.Path], string(b))
+			}
+		}
 	}
 	return found
 }
 
+// wantNotLost checks that a content of a file can be found again: in the history of
+// that very file, in the project, or in a kept copy whose note says it is from there.
 func wantNotLost(t *testing.T, w *testkit.World, rel, content string) {
 	t.Helper()
-	if !slices.Contains(w.Contents(w.Git, rel), content) && !slices.Contains(onDisk(t, w), content) {
-		t.Errorf("%q is neither saved nor on disk", content)
+	if w.Git.Read(rel) != content && !slices.Contains(w.Contents(w.Git, rel), content) && !slices.Contains(copies(t, w)[rel], content) {
+		t.Errorf("%s: %q is neither saved nor on disk", rel, content)
+	}
+}
+
+// wantSettled tidies up once a day. Each content of a file must stay in
+// the project, or be saved, or be in a file that is reported each time.
+func wantSettled(t *testing.T, w *testkit.World, want map[string][]string) {
+	t.Helper()
+	for range 2 { // the first may only find out that a copy is there
+		w.Now = w.Now.Add(25 * time.Hour)
+		var reported []string
+		for _, where := range tidy(t, w) {
+			b, err := os.ReadFile(where)
+			if err != nil {
+				t.Errorf("a file that needs attention: %v", err)
+			}
+			reported = append(reported, string(b))
+		}
+		for rel, contents := range want {
+			saved := w.Contents(w.Git, rel)
+			for _, c := range contents {
+				if w.Git.Read(rel) != c && !slices.Contains(saved, c) && !slices.Contains(reported, c) {
+					t.Errorf("%s: %q is neither saved nor reported", rel, c)
+				}
+			}
+		}
+	}
+	if left := copies(t, w); len(left) != 0 {
+		t.Errorf("kept for days: %q", left)
 	}
 }
 
@@ -133,8 +169,53 @@ func TestRestoreCrashEverywhere(t *testing.T) {
 			if left := tidy(t, w); len(left) != 0 {
 				t.Errorf("needs attention: %q", left)
 			}
+			wantSettled(t, w, map[string][]string{"notes/a": {"a 1", "local edit"}})
 		},
 	}.AtEveryStep(t)
+}
+
+// Cleaning up is stopped at every step, while an editor that still has the old file
+// open writes to it.
+func TestTidyCrashEverywhere(t *testing.T) {
+	const late = "local edit and more"
+	testkit.Crash{
+		Setup: func(t *testing.T) *testkit.World {
+			w := tracked(t)
+			w.Git.Write("notes/a", "local edit")
+			w.Git.Write("notes/b", "local edit")
+			h := openForAppend(t, w, "notes/b")
+			restore(t, w, "", "notes/a")
+			w.Now = w.Now.Add(time.Minute) // so that they come in the same order each time
+			restore(t, w, "", "notes/b")
+			if _, err := h.WriteString(" and more"); err != nil {
+				t.Fatal(err)
+			}
+			w.Now = w.Now.Add(25 * time.Hour)
+			return w
+		},
+		Op: func(w *testkit.World, e *engine.Engine) error {
+			_, err := e.Tidy(w.Project(e, w.Git))
+			return err //nolint:wrapcheck // a test
+		},
+		Between: func(w *testkit.World) { w.Save(w.Plain) },
+		Stopped: func(t *testing.T, w *testkit.World, _ string) {
+			wantNotLost(t, w, "notes/a", "local edit")
+			wantNotLost(t, w, "notes/b", late)
+		},
+		Check: func(t *testing.T, w *testkit.World, _ string) {
+			wantSettled(t, w, map[string][]string{"notes/a": {"a 1", "local edit"}, "notes/b": {"b 1", late}})
+		},
+	}.AtEveryStep(t)
+}
+
+func openForAppend(t *testing.T, w *testkit.World, rel string) *os.File {
+	t.Helper()
+	h, err := os.OpenFile(filepath.Join(w.Git.Root, rel), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	return h
 }
 
 func TestRestoreEditorAtEveryStep(t *testing.T) {
@@ -156,17 +237,26 @@ func TestRestoreEditorAtEveryStep(t *testing.T) {
 	}
 	var names []string
 	for _, s := range steps {
-		names = append(names, s+" by rename", s+" in place")
+		names = append(names, s+" by rename", s+" in place", s+" through an open file")
 	}
 	testkit.Each(t, names, func(t *testing.T, i int) {
 		w := setup(t)
 		e := w.Engine()
 		n := 0
+		h := openForAppend(t, w, "notes/a")
+		wrote := map[string]string{"notes/a": "by the editor in notes/a", "notes/b": "by the editor in notes/b"}
+		if i%3 == 2 {
+			wrote = map[string]string{"notes/a": "local edit by the editor"}
+		}
 		e.Step = func(string) error {
-			if n == i/2 {
+			if n == i/3 && i%3 == 2 {
+				if _, err := h.WriteString(" by the editor"); err != nil {
+					t.Error(err)
+				}
+			} else if n == i/3 {
 				for _, rel := range []string{"notes/a", "notes/b"} {
 					full := filepath.Join(w.Git.Root, rel)
-					if i%2 == 0 {
+					if i%3 == 0 {
 						w.Git.Write("notes/tmp", "by the editor in "+rel)
 						if err := os.Rename(filepath.Join(w.Git.Root, "notes/tmp"), full); err != nil {
 							t.Error(err)
@@ -180,14 +270,15 @@ func TestRestoreEditorAtEveryStep(t *testing.T) {
 			return nil
 		}
 		_, err := restoreIn(w, e, w.Git, "", "notes") // may refuse
-		for _, rel := range []string{"notes/a", "notes/b"} {
-			wantNotLost(t, w, rel, "by the editor in "+rel)
+		for rel, content := range wrote {
+			wantNotLost(t, w, rel, content)
 		}
 		wantNotLost(t, w, "notes/a", "a 1")
-		tidy(t, w)
-		for _, rel := range []string{"notes/a", "notes/b"} {
-			wantNotLost(t, w, rel, "by the editor in "+rel)
+		want := map[string][]string{}
+		for rel, content := range wrote {
+			want[rel] = []string{content}
 		}
+		wantSettled(t, w, want)
 		if t.Failed() {
 			t.Logf("Restore = %v", err)
 		}
@@ -273,7 +364,7 @@ func TestRestoreLateSecretStaysPut(t *testing.T) {
 	w := tracked(t)
 	w.Git.Write("notes/a", "local edit")
 	key := "-----BEGIN " + "PRIVATE KEY-----\nabc\n-----END " + "PRIVATE KEY-----\n"
-	e := w.Engine()
+	e := w.Engine() // the whole key is looked for below: "abc" alone can be in any object ID
 	e.Step = func(name string) error {
 		if name == "swap" {
 			w.Git.Write("notes/a", key)
@@ -296,7 +387,7 @@ func TestRestoreLateSecretStaysPut(t *testing.T) {
 	if _, err := os.Stat(where); err != nil {
 		t.Errorf("the secret is gone: %v", err)
 	}
-	if objects := testkit.Git(t, w.StoreDir(), "cat-file", "--batch-all-objects", "--batch"); strings.Contains(objects, "abc") {
+	if objects := testkit.Git(t, w.StoreDir(), "cat-file", "--batch-all-objects", "--batch"); strings.Contains(objects, strings.TrimSpace(key)) {
 		t.Error("the secret is in the store")
 	}
 }

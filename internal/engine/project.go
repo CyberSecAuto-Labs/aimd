@@ -234,6 +234,23 @@ func contains(outer, inner string) bool {
 	}
 }
 
+// overlaps returns an error if the plain folder p is inside another recorded one, or
+// the reverse. Both would save the files they share, and restore them over each other.
+func overlaps(r *home.Record, p *Project, key string) error {
+	for other, place := range r.Projects {
+		if other == key || p.Git || place.Git || !exists(place.Path) {
+			continue
+		}
+		if contains(place.Path, p.Root) {
+			return fmt.Errorf("%w: %s is inside the project %s", ErrRefusedPlace, p.Root, place.Path)
+		}
+		if contains(p.Root, place.Path) {
+			return fmt.Errorf("%w: %s contains the project %s", ErrRefusedPlace, p.Root, place.Path)
+		}
+	}
+	return nil
+}
+
 // isRoot reports whether dir is the root of a repository.
 func isRoot(dir string) bool {
 	_, err := os.Lstat(filepath.Join(dir, ".git"))
@@ -297,6 +314,25 @@ func (e *Engine) checkPlace(root string) error {
 		}
 		if contains(at, root) || contains(root, at) {
 			return refuse("it overlaps with aimd's own folder " + own)
+		}
+	}
+	return nil
+}
+
+// checkGitDir refuses a repository whose own files git takes for files of a project.
+// aimd keeps private files there, which is only safe in a folder called .git.
+func checkGitDir(dir string) error {
+	if at, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = at
+	}
+	for ; dir != "" && dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+		if strings.EqualFold(filepath.Base(dir), ".git") {
+			return nil
+		}
+		if up := filepath.Dir(dir); isRoot(up) {
+			if _, err := project.At(up); err == nil { // an error: git has no files there
+				return fmt.Errorf("%w: git itself would add the files in %s, which is not called .git", ErrRefusedPlace, dir)
+			}
 		}
 	}
 	return nil

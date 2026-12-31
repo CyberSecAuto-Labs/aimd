@@ -220,17 +220,9 @@ func Remove(d *projfs.Dir) error {
 }
 
 func hideFromGit(d *projfs.Dir, r Rules, searchFileIsOurs bool) error {
-	spelled, err := gitSpelling(d.Path(), paths(r.Tracked))
+	entries, err := gitPatterns(d.Path(), paths(r.Tracked))
 	if err != nil {
 		return err
-	}
-	var entries []string
-	for _, p := range spelled {
-		e, err := gitPattern(p)
-		if err != nil {
-			return err
-		}
-		entries = append(entries, e)
 	}
 	probes := Probes(r.Tracked)
 	if searchFileIsOurs {
@@ -257,15 +249,39 @@ func hideFromGit(d *projfs.Dir, r Rules, searchFileIsOurs bool) error {
 	if err != nil {
 		return err
 	}
-	if len(visible) == 0 || r.Partial {
-		if _, err := edit(d, projfs.Exclude, func([]string) []string { return entries }); err != nil {
-			return err
-		}
-	}
-	if len(visible) > 0 {
+	if len(visible) > 0 && !r.Partial {
 		return &VisibleError{Paths: reported(visible)}
 	}
-	return nil
+	shown, err := gitPatterns(d.Path(), reported(visible))
+	if err != nil {
+		return err
+	}
+	_, err = edit(d, projfs.Exclude, func(old []string) []string {
+		// A rule for a file can still work where the one for its folder does not.
+		return append(slices.Clone(entries), slices.DeleteFunc(slices.Clone(old), func(e string) bool {
+			return slices.Contains(entries, e) || !slices.ContainsFunc(shown, func(dir string) bool { return strings.HasPrefix(e, dir+"/") })
+		})...)
+	})
+	if err == nil && len(visible) > 0 {
+		return &VisibleError{Paths: reported(visible)}
+	}
+	return err
+}
+
+func gitPatterns(root string, paths []string) ([]string, error) {
+	spelled, err := gitSpelling(root, paths)
+	if err != nil {
+		return nil, err
+	}
+	var patterns []string
+	for _, p := range spelled {
+		e, err := gitPattern(p)
+		if err != nil {
+			return nil, err
+		}
+		patterns = append(patterns, e)
+	}
+	return patterns, nil
 }
 
 // Probes returns the paths to check for the given tracked paths. A folder is checked

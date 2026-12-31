@@ -48,7 +48,7 @@ func (s *session) tidy() (kept []projfs.Leftover, err error) {
 // cannot be.
 func (s *session) settle(l projfs.Leftover) (bool, error) {
 	if !l.Swapped {
-		return true, s.discard(l, history.Proof{})
+		return s.discard(l, history.Proof{})
 	}
 	if l.Content == nil || l.Note.Path == "" {
 		return false, nil
@@ -61,7 +61,7 @@ func (s *session) settle(l projfs.Leftover) (bool, error) {
 		if l.Note.Key != s.p.Key || !s.inStore {
 			return false, nil // another worktree's
 		}
-		at, _, err := s.saveLate(l.Note.Path, *l.Content)
+		at, err := s.saveLate(l.Note.Path, *l.Content)
 		if err != nil || at == "" {
 			return false, err
 		}
@@ -69,15 +69,19 @@ func (s *session) settle(l projfs.Leftover) (bool, error) {
 			return false, err
 		}
 	}
-	return true, s.discard(l, *proof)
+	return s.discard(l, *proof)
 }
 
-func (s *session) discard(l projfs.Leftover, proof history.Proof) error {
+// discard returns false if the leftover has to stay for good.
+func (s *session) discard(l projfs.Leftover, proof history.Proof) (bool, error) {
 	err := s.dir.Discard(l, proof, s.e.Store.Verify, s.e.now())
-	if err != nil && !errors.Is(err, projfs.ErrTooSoon) {
-		return fmt.Errorf("removing a replaced file: %w", err)
+	switch {
+	case errors.Is(err, projfs.ErrKept):
+		return false, nil
+	case err != nil && !errors.Is(err, projfs.ErrTooSoon):
+		return false, fmt.Errorf("removing a replaced file: %w", err)
 	}
-	return nil
+	return true, nil
 }
 
 // saved returns the proof that some save holds this content of a file, or nil.
@@ -99,25 +103,28 @@ func (s *session) saved(key, path string, c projfs.Content) (*history.Proof, err
 }
 
 // saveLate saves an edit that a restore displaced at the last moment, after the same
-// checks as any other save. Without a save, it returns why.
-func (s *session) saveLate(path string, c projfs.Content) (history.CommitID, capture.Reason, error) {
-	why, ok, err := s.maySave(path, c)
+// checks as any other save. It returns "" if it may not.
+func (s *session) saveLate(path string, c projfs.Content) (history.CommitID, error) {
+	if !covered(s.info, path) || excepted(s.info, path) {
+		return "", nil // the user untracked it since
+	}
+	_, ok, err := s.maySave(path, c)
 	if err != nil || !ok {
-		return "", why, err
+		return "", err
 	}
 	id, err := s.e.Store.WriteBlob(c.Bytes)
 	if err != nil {
-		return "", 0, fmt.Errorf("saving the last edit of %s: %w", path, err)
+		return "", fmt.Errorf("saving the last edit of %s: %w", path, err)
 	}
 	files := maps.Clone(s.files)
 	files[path] = history.File{Blob: id, Exec: c.Exec}
 	if err := s.e.step("late"); err != nil {
-		return "", 0, err
+		return "", err
 	}
 	if _, err := s.commit(s.info, files, backupVerb); err != nil {
-		return "", 0, err
+		return "", err
 	}
-	return s.head, 0, nil
+	return s.head, nil
 }
 
 // maySave asks about a likely secret and writes a new answer down.

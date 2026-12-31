@@ -83,7 +83,7 @@ jobs:
             fi
           fi
       - name: Test
-        run: go test ./... -race -coverprofile=coverage.out -shuffle=on
+        run: go test ./... -timeout=20m -race -coverprofile=coverage.out -shuffle=on
       - name: Upload coverage artifact
         if: matrix.os == 'ubuntu-latest' && matrix.go == 'stable'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

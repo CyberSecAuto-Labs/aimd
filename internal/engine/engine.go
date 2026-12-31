@@ -5,6 +5,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -63,7 +64,11 @@ type session struct {
 	info    history.Info
 	files   history.Tree
 	inStore bool // the project has saves
-	release func()
+	// last is what the last save says about each file. It differs from files if there
+	// is a newer backup, which replaced says.
+	last     history.Tree
+	replaced bool
+	release  func()
 }
 
 // begin takes the lock, then looks at the project again, which may have changed since
@@ -131,7 +136,7 @@ func (s *session) unchanged() error {
 
 // open opens the folder of the project s.p and loads its last save.
 func (s *session) open() (err error) {
-	if err := s.e.checkPlace(s.p.Root); err != nil {
+	if err := errors.Join(s.e.checkPlace(s.p.Root), checkGitDir(s.p.gitDir)); err != nil {
 		return err
 	}
 	s.info, s.files, err = s.e.Store.Load(s.head, s.p.Key)
@@ -142,6 +147,9 @@ func (s *session) open() (err error) {
 		return fmt.Errorf("the private store: %w", err)
 	default:
 		s.inStore = true
+		if err := s.findLast(); err != nil {
+			return err
+		}
 	}
 	if err := s.keepRemote(); err != nil {
 		return err
@@ -153,24 +161,32 @@ func (s *session) open() (err error) {
 	return nil
 }
 
+// findLast looks for the last save behind the backups that restores made.
+func (s *session) findLast() error {
+	id, newest, err := s.e.Store.LastSave(s.p.Key, backupVerb)
+	if err != nil {
+		return fmt.Errorf("the private store: %w", err)
+	}
+	if s.last = s.files; newest || id == "" {
+		return nil
+	}
+	_, last, err := s.e.Store.Load(id, s.p.Key)
+	if err != nil {
+		return fmt.Errorf("the private store: %w", err)
+	}
+	s.last, s.replaced = maps.Clone(s.files), true
+	maps.Copy(s.last, last)
+	return nil
+}
+
 // keepRemote makes sure that a project keeps the first remote it had. The key alone
 // does not tell, if the project was tracked before it had one.
 func (s *session) keepRemote() error {
 	if s.p.RemoteURL == "" {
 		return nil
 	}
-	if s.info.RemoteURL != "" {
-		first, err := project.DeriveKey(s.info.RemoteURL)
-		if err != nil {
-			return fmt.Errorf("the project's remote: %w", err)
-		}
-		now, err := project.DeriveKey(s.p.RemoteURL)
-		if err != nil {
-			return fmt.Errorf("the remote of %s: %w", s.p.Root, err)
-		}
-		if now != first {
-			return movedTo(s.p.Root, "the repository there belongs to "+s.p.RemoteURL+" now")
-		}
+	if s.info.RemoteURL != "" && !project.SameRemote(s.info.RemoteURL, s.p.RemoteURL) {
+		return movedTo(s.p.Root, "the repository there belongs to "+s.p.RemoteURL+" now")
 	}
 	s.info.RemoteURL = s.p.RemoteURL
 	return nil
@@ -211,7 +227,7 @@ func (s *session) checkFolder() error {
 		if s.inStore {
 			return fmt.Errorf("%w: it has saved files, but this machine has no record of its folder; run `aimd relocate` in it", ErrMoved)
 		}
-		return nil
+		return overlaps(s.record, &s.p, "")
 	}
 	if _, ino := s.dir.ID(); ino != place.Ino {
 		return movedTo(s.p.Root, "there is a different folder at "+place.Path+" now")

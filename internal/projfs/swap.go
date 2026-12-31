@@ -13,6 +13,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -56,7 +58,13 @@ const (
 	itemPrefix = "restore-"
 	contentF   = "content"
 	noteF      = "note.json"
+	sinceF     = "since" // when the swap was made
+	// goingSuffix marks a file that is being deleted.
+	goingSuffix = ".going"
 )
+
+// itemID is what aimd calls its items. Other names are somebody else's.
+var itemID = regexp.MustCompile(`^\d{8}-\d{6}-[0-9a-f]{12}$`)
 
 // Replace swaps c with the file at rel in one step. It needs the proof that the
 // current content is saved, and verify to check that proof against the store. The
@@ -100,6 +108,9 @@ func (d *Dir) Replace(rel string, c Content, p history.Proof, verify func(histor
 	}
 
 	out := Outcome{NoteID: it.id, Where: filepath.Join(it.dir.Name(), contentF)}
+	if err := it.startDay(d.now()); err != nil {
+		return out, err
+	}
 	mode := newMode(c.Exec)
 	if st, err := lstatat(it.dir, contentF); err == nil && kindOf(uint32(st.Mode)) == File { //nolint:unconvert // the type differs between systems
 		mode = likeMode(os.FileMode(st.Mode)&0o777, c.Exec)
@@ -293,29 +304,87 @@ func (it *item) close() {
 	}
 }
 
+// startDay writes down when the file was displaced. Preparing it may have been long
+// before, if the computer slept in between.
+func (it *item) startDay(now time.Time) error {
+	f, err := writeNew(it.dir, sinceF, []byte(now.UTC().Format(time.RFC3339Nano)))
+	if err != nil {
+		return err
+	}
+	_ = f.Close()
+	return flushFolder(it.dir)
+}
+
 // remove deletes the prepared file and its note. The caller knows that the file is
 // not the only copy of anything.
 func (it *item) remove() error {
-	for _, name := range []string{contentF, noteF} {
-		if err := unix.Unlinkat(int(it.dir.Fd()), name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+	if err := unix.Unlinkat(int(it.dir.Fd()), contentF, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		return fmt.Errorf("removing %s: %w", filepath.Join(it.dir.Name(), contentF), err)
+	}
+	return it.removeEmpty()
+}
+
+// removeEmpty deletes the folder of an item that has no content any more. If it has
+// other files, somebody else put them there: they stay, and so does the note.
+func (it *item) removeEmpty() error {
+	dir := int(it.dir.Fd())
+	notes := map[string][]byte{}
+	for _, name := range []string{sinceF, noteF} {
+		b, err := readAll(it.dir, name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		notes[name] = b
+		if err := unix.Unlinkat(dir, name, 0); err != nil {
 			return fmt.Errorf("removing %s: %w", filepath.Join(it.dir.Name(), name), err)
 		}
 	}
-	if err := unix.Unlinkat(int(it.stage.Fd()), itemPrefix+it.id, unix.AT_REMOVEDIR); err != nil {
-		return fmt.Errorf("removing %s: %w", it.dir.Name(), err)
+	err := unix.Unlinkat(int(it.stage.Fd()), itemPrefix+it.id, unix.AT_REMOVEDIR)
+	if err == nil {
+		return nil
 	}
-	return nil
+	for name, b := range notes {
+		f, backErr := writeNew(it.dir, name, b)
+		if backErr != nil {
+			return errors.Join(err, backErr)
+		}
+		_ = f.Close()
+	}
+	if errors.Is(err, unix.ENOTEMPTY) || errors.Is(err, unix.EEXIST) {
+		return fmt.Errorf("%s has files that are not aimd's: %w", it.dir.Name(), ErrKept)
+	}
+	return fmt.Errorf("removing %s: %w", it.dir.Name(), err)
+}
+
+func readAll(dir *os.File, name string) ([]byte, error) {
+	path := filepath.Join(dir.Name(), name)
+	fd, err := openat(int(dir.Fd()), name, unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, fmt.Errorf("opening %s: %w", path, err)
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", path, err)
+	}
+	return b, nil
 }
 
 // Leftover is a file kept in the staging folder.
 type Leftover struct {
 	Note Note
-	// Swapped means the file came out of the project. Otherwise it is only a copy
-	// of a save that was prepared and never used.
+	// Swapped means the file came out of the project, or that it is not clear where
+	// it came from. Otherwise it is only a copy of a save that was prepared and never
+	// used.
 	Swapped bool
 	Where   string
 	Content *Content // nil when it is not an ordinary file, or not a readable one
 	damaged bool
+	since   time.Time // of the swap, zero if that is not known
 	id      string
 }
 
@@ -333,6 +402,7 @@ func (d *Dir) Leftovers() ([]Leftover, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w", stage.Name(), err)
 	}
+	slices.Sort(names) // oldest first
 	var found []Leftover
 	for _, name := range names {
 		id, ok := strings.CutPrefix(name, itemPrefix)
@@ -349,7 +419,14 @@ func (d *Dir) Leftovers() ([]Leftover, error) {
 }
 
 func (d *Dir) leftover(stage *os.File, id string) (Leftover, error) {
+	unclear := Leftover{id: id, Where: filepath.Join(stage.Name(), itemPrefix+id), Swapped: true, damaged: true}
+	if !itemID.MatchString(id) {
+		return unclear, nil
+	}
 	dir, err := openFolder(stage, itemPrefix+id)
+	if errors.Is(err, ErrNotFolder) {
+		return unclear, nil
+	}
 	if err != nil {
 		return Leftover{}, err
 	}
@@ -357,9 +434,9 @@ func (d *Dir) leftover(stage *os.File, id string) (Leftover, error) {
 	l := Leftover{id: id, Where: filepath.Join(dir.Name(), contentF)}
 
 	staged := uint64(0)
-	note, err := d.readIn(dir, noteF, 1<<20)
+	note, noteErr := d.readIn(dir, noteF, 1<<20)
 	switch {
-	case err != nil: // also when there is none
+	case noteErr != nil: // also when there is none
 		l.damaged = true
 	default:
 		var n diskNote
@@ -368,24 +445,41 @@ func (d *Dir) leftover(stage *os.File, id string) (Leftover, error) {
 		}
 		l.Note, staged = n.Note, n.Staged
 	}
+	if b, err := readAll(dir, sinceF); err == nil {
+		l.since, _ = time.Parse(time.RFC3339Nano, string(b)) // zero if damaged
+	}
 
+	name := contentF
 	st, err := lstatat(dir, contentF)
+	going, goingErr := lstatat(dir, contentF+goingSuffix)
+	switch {
+	case goingErr == nil && err == nil:
+		// Deleting was interrupted, and then somebody put another file there.
+		unclear.Note = l.Note
+		return unclear, nil
+	case goingErr == nil:
+		name, st, err = contentF+goingSuffix, going, nil
+		l.Where = filepath.Join(dir.Name(), name)
+	}
 	if errors.Is(err, fs.ErrNotExist) {
-		return l, nil // moved into place as a new file
+		// Moved into place as a new file. But aimd never leaves a damaged note alone.
+		l.Swapped = l.damaged && !errors.Is(noteErr, fs.ErrNotExist)
+		return l, nil
 	}
 	if err != nil {
 		return l, err
 	}
 	// An empty file without a good note is what an interrupted preparation leaves.
 	l.Swapped = st.Ino != staged && (!l.damaged || st.Size > 0)
-	if c, err := d.readIn(dir, contentF, SizeLimit); err == nil {
+	if c, err := d.readIn(dir, name, SizeLimit); err == nil {
 		l.Content = &c
 	}
 	return l, nil
 }
 
 // Discard deletes a leftover. One that came out of the project must be a day old,
-// and p must prove that its content, as it is now, is saved.
+// and p must prove that its content, as it is now, is saved. ErrKept means that it
+// stays for good, unless its content gets saved.
 func (d *Dir) Discard(l Leftover, p history.Proof, verify func(history.Proof) error, now time.Time) error {
 	stage, err := d.openStage(false)
 	if err != nil {
@@ -398,21 +492,33 @@ func (d *Dir) Discard(l Leftover, p history.Proof, verify func(history.Proof) er
 	if err != nil {
 		return err
 	}
+	switch {
+	case l.Swapped && l.damaged:
+		return fmt.Errorf("%s: its note is missing or damaged: %w", l.Where, ErrKept)
+	case l.Swapped && l.Content == nil:
+		return fmt.Errorf("%s: %w: %w", l.Where, ErrNotFile, ErrKept)
+	}
 	if it.dir, err = openFolder(stage, itemPrefix+l.id); err != nil {
 		return err
 	}
 	if !l.Swapped {
 		return it.remove()
 	}
+	if l.since.IsZero() {
+		// Stopped right after the swap, whenever that was.
+		if err := unix.Unlinkat(int(it.dir.Fd()), sinceF, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("%s: %w", l.Where, err)
+		}
+		l.since = now
+		if err := it.startDay(now); err != nil {
+			return err
+		}
+	}
 	switch {
-	case l.damaged:
-		return fmt.Errorf("%s: its note is missing or damaged", l.Where)
-	case l.Content == nil:
-		return fmt.Errorf("%s: %w", l.Where, ErrNotFile)
-	case now.Sub(l.Note.At) < keepFor:
+	case now.Sub(l.since) < keepFor:
 		return fmt.Errorf("%s: %w", l.Where, ErrTooSoon)
 	case !p.Covers(l.Note.Key, l.Note.Path, l.Content.Bytes, l.Content.Exec):
-		return fmt.Errorf("%s has content that is not saved", l.Where)
+		return fmt.Errorf("%s has content that is not saved: %w", l.Where, ErrKept)
 	}
 	if err := verify(p); err != nil {
 		return fmt.Errorf("checking the save of %s: %w", l.Note.Path, err)
@@ -421,47 +527,108 @@ func (d *Dir) Discard(l Leftover, p history.Proof, verify func(history.Proof) er
 	if err != nil {
 		return err
 	}
-	return it.remove()
+	return it.removeEmpty()
 }
 
 // drop deletes a kept file if saved still says so for its content as it is now. An
-// editor can write to it at any moment, so drop looks again right before deleting
-// and also after, while it can still bring the content back.
+// editor can write to it, or put another file in its place, at any moment. So drop
+// renames it, looks again, and only then deletes what has the new name. Stopped on
+// the way, it goes on from there the next time.
 func (d *Dir) drop(dir *os.File, name string, saved func(Content) bool) error {
-	path := filepath.Join(dir.Name(), name)
+	path, going, at := filepath.Join(dir.Name(), name), name+goingSuffix, int(dir.Fd())
 	if err := d.step("discard"); err != nil {
 		return err
 	}
-	fd, err := openat(int(dir.Fd()), name, unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	err := moveNew(at, name, at, going)
+	if errors.Is(err, unix.ENOENT) {
+		_, err = lstatat(dir, going)
+	}
+	if errors.Is(err, unix.EEXIST) {
+		return fmt.Errorf("%s: there are two files now: %w", path, ErrKept)
+	}
 	if err != nil {
-		return fmt.Errorf("opening %s: %w", path, err)
+		return fmt.Errorf("removing %s: %w", path, err)
+	}
+	keep := func(why string) error {
+		if err := moveNew(at, going, at, name); err != nil && !errors.Is(err, unix.EEXIST) {
+			return fmt.Errorf("putting back %s: %w", path, err)
+		}
+		return fmt.Errorf("%s %s: %w", path, why, ErrKept)
+	}
+
+	fd, err := openat(at, going, unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return keep("is not an ordinary file")
 	}
 	f := os.NewFile(uintptr(fd), path)
 	defer func() { _ = f.Close() }()
-	before, err := d.readIn(dir, name, SizeLimit)
-	if err != nil {
+	before, err := d.readIn(dir, going, SizeLimit)
+	if err != nil || !saved(before) {
+		return keep("has content that is not saved")
+	}
+	if err := d.step("discarded"); err != nil {
 		return err
 	}
-	if !saved(before) {
-		return fmt.Errorf("%s has content that is not saved", path)
+	if now, err := d.readIn(dir, going, SizeLimit); err != nil || !bytes.Equal(now.Bytes, before.Bytes) {
+		return keep("was written to just now")
 	}
-	if err := unix.Unlinkat(int(dir.Fd()), name, 0); err != nil {
+	if err := unix.Unlinkat(at, going, 0); err != nil {
 		return fmt.Errorf("removing %s: %w", path, err)
 	}
-	stop := d.step("discarded")
-	after, err := io.ReadAll(io.NewSectionReader(f, 0, math.MaxInt64))
+	// The last look: the content can still be brought back.
+	last, err := io.ReadAll(io.NewSectionReader(f, 0, math.MaxInt64))
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", path, err)
 	}
-	if bytes.Equal(after, before.Bytes) {
-		return stop
+	if bytes.Equal(last, before.Bytes) {
+		return nil
 	}
-	back, err := writeNew(dir, name, after)
+	back, err := writeNew(dir, name, last)
 	if err != nil {
 		return err
 	}
 	_ = back.Close()
-	return errors.Join(fmt.Errorf("%s was written to just now, so it stays", path), stop)
+	return fmt.Errorf("%s was written to just now: %w", path, ErrKept)
+}
+
+// AdoptPlain moves what is in the staging folder of a project without Git to the one
+// inside .git, after the project became a repository: git would show it otherwise.
+func (d *Dir) AdoptPlain() error {
+	if d.git == nil {
+		return nil
+	}
+	from, err := openFolder(d.root, PlainStaging)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = from.Close() }()
+	to, err := d.openStage(true)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = to.Close() }()
+	names, err := from.Readdirnames(-1)
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", from.Name(), err)
+	}
+	for _, name := range names {
+		if err := d.step("adopt"); err != nil {
+			return err
+		}
+		if err := moveNew(int(from.Fd()), name, int(to.Fd()), name); err != nil {
+			return fmt.Errorf("moving %s into .git: %w", filepath.Join(from.Name(), name), err)
+		}
+	}
+	if err := errors.Join(flushFolder(to), flushFolder(from)); err != nil {
+		return err
+	}
+	if err := unix.Unlinkat(int(d.root.Fd()), PlainStaging, unix.AT_REMOVEDIR); err != nil {
+		return fmt.Errorf("removing %s: %w", from.Name(), err)
+	}
+	return nil
 }
 
 // CanSwap returns an error if files at the given paths could not be replaced in one

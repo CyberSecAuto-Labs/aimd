@@ -52,7 +52,7 @@ func (s *Store) LastSave(key, except string) (id CommitID, newest bool, err erro
 	newest = true
 	for _, l := range strings.Split(string(out), "\n") {
 		f := strings.Split(l, "\x00")
-		if len(f) != 3 || f[1] != key {
+		if len(f) != 3 || f[1] != trailerKey(key) {
 			continue
 		}
 		if f[2] != except {
