@@ -2,186 +2,418 @@ package watcher
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/fsnotify/fsnotify"
+
+	"github.com/CyberSecAuto-Labs/aimd/internal/history"
 )
 
-func writeFile(t *testing.T, path, content string) {
+// watched is a watcher at work on project folders, with a Save that only takes notes.
+type watched struct {
+	t    *testing.T
+	root string
+	w    *Watcher
+
+	mu      sync.Mutex
+	targets []Target
+	saves   []string
+	times   []time.Time
+	fail    func(key string) error
+	logs    []string
+	stop    func() error
+}
+
+const app = "app"
+
+// never is longer than any test waits.
+const never = time.Hour
+
+func watch(t *testing.T, quiet, longest, sweep time.Duration, tracked ...string) *watched {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-		t.Fatalf("write %s: %v", path, err)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestWatcher_ChangeTriggersOnChangeAndOnSync(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	file := filepath.Join(dir, "overlay.md")
-	writeFile(t, file, "initial")
-
-	changes := make(chan Event, 16)
-	syncs := make(chan string, 16)
-
-	w, err := New(Config{
-		Debounce: 50 * time.Millisecond,
-		OnChange: func(e Event) { changes <- e },
-		OnSync:   func(key string) { syncs <- key },
+	f := &watched{t: t, root: root}
+	for _, p := range tracked {
+		if strings.HasSuffix(p, "/") {
+			f.mkdir(p)
+		} else {
+			f.write(p)
+		}
+	}
+	f.targets = []Target{target(app, root, tracked...)}
+	f.w, err = New(Config{Quiet: quiet, Longest: longest, Sweep: sweep,
+		Projects: func() ([]Target, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return slices.Clone(f.targets), nil
+		},
+		Save: func(key string) error {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.saves, f.times = append(f.saves, key), append(f.times, time.Now())
+			if f.fail != nil {
+				return f.fail(key)
+			}
+			return nil
+		},
+		Log: func(s string) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.logs = append(f.logs, s)
+		},
 	})
 	if err != nil {
-		t.Fatalf("New: %v", err)
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = w.Close() })
-
-	if err := w.Add(file, "myproj"); err != nil {
-		t.Fatalf("Add: %v", err)
-	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- w.Run(ctx) }()
-
-	writeFile(t, file, "changed")
-
-	select {
-	case e := <-changes:
-		if e.ProjectKey != "myproj" {
-			t.Fatalf("OnChange ProjectKey = %q, want myproj", e.ProjectKey)
-		}
-		if filepath.Clean(e.Path) != filepath.Clean(file) {
-			t.Fatalf("OnChange Path = %q, want %q", e.Path, file)
-		}
-	case <-time.After(readTimeout):
-		t.Fatal("OnChange never fired")
-	}
-
-	select {
-	case key := <-syncs:
-		if key != "myproj" {
-			t.Fatalf("OnSync key = %q, want myproj", key)
-		}
-	case <-time.After(readTimeout):
-		t.Fatal("OnSync never fired")
-	}
-
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Run returned error: %v", err)
-		}
-	case <-time.After(readTimeout):
-		t.Fatal("Run did not return after cancel")
-	}
-}
-
-func TestWatcher_RunFlushesPendingOnCancel(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	file := filepath.Join(dir, "overlay.md")
-	writeFile(t, file, "initial")
-
-	syncs := make(chan string, 16)
-
-	// Long debounce: the timer will not fire on its own, so the only way OnSync
-	// runs is via the flush on ctx cancel.
-	w, err := New(Config{
-		Debounce: time.Hour,
-		OnSync:   func(key string) { syncs <- key },
-	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	t.Cleanup(func() { _ = w.Close() })
-
-	if err := w.Add(file, "myproj"); err != nil {
-		t.Fatalf("Add: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- w.Run(ctx) }()
-
-	writeFile(t, file, "changed")
-
-	// Wait until the change has been registered as pending, then cancel.
-	deadline := time.After(readTimeout)
-	for len(w.debouncer.Pending()) == 0 {
+	go func() { done <- f.w.Run(ctx) }()
+	f.stop = sync.OnceValue(func() error {
+		cancel()
 		select {
-		case <-deadline:
-			t.Fatal("change never became pending")
-		case <-time.After(5 * time.Millisecond):
+		case err := <-done:
+			return err
+		case <-time.After(10 * time.Second):
+			return errors.New("the watcher does not stop")
 		}
+	})
+	t.Cleanup(func() { _ = f.stop() })
+	return f
+}
+
+func target(key, root string, tracked ...string) Target {
+	t := Target{Key: key, Root: root}
+	for _, p := range tracked {
+		t.Tracked = append(t.Tracked, history.Tracked{Path: strings.TrimSuffix(p, "/"), Dir: strings.HasSuffix(p, "/")})
 	}
+	return t
+}
 
-	cancel()
+func (f *watched) path(rel string) string { return filepath.Join(f.root, rel) }
 
-	select {
-	case key := <-syncs:
-		if key != "myproj" {
-			t.Fatalf("flushed OnSync key = %q, want myproj", key)
-		}
-	case <-time.After(readTimeout):
-		t.Fatal("Run did not flush pending OnSync on cancel")
-	}
-
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Run returned error: %v", err)
-		}
-	case <-time.After(readTimeout):
-		t.Fatal("Run did not return after cancel")
+func (f *watched) mkdir(rel string) {
+	f.t.Helper()
+	if err := os.MkdirAll(f.path(rel), 0o755); err != nil {
+		f.t.Fatal(err)
 	}
 }
 
-func TestNew_NilOnSyncErrors(t *testing.T) {
-	t.Parallel()
-
-	_, err := New(Config{Debounce: time.Second})
-	if err == nil {
-		t.Fatal("New with nil OnSync should error")
+func (f *watched) write(rel string) {
+	f.t.Helper()
+	f.mkdir(filepath.Dir(rel))
+	if err := os.WriteFile(f.path(rel), []byte(time.Now().String()), 0o600); err != nil {
+		f.t.Fatal(err)
 	}
 }
 
-func TestWatcher_AddMissingParentErrors(t *testing.T) {
-	t.Parallel()
+func (f *watched) count(key string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, k := range f.saves {
+		if k == key {
+			n++
+		}
+	}
+	return n
+}
 
-	w, err := New(Config{Debounce: time.Second, OnSync: func(string) {}})
+// wait waits until a project was saved n times in all.
+func (f *watched) wait(key string, n int) {
+	f.t.Helper()
+	for end := time.Now().Add(10 * time.Second); f.count(key) < n; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.t.Fatalf("%s was saved %d times, want %d; log: %q", key, slicesCount(f.saves, key), n, f.logs)
+		}
+	}
+}
+
+func slicesCount(all []string, s string) (n int) {
+	for _, a := range all {
+		if a == s {
+			n++
+		}
+	}
+	return n
+}
+
+// calm fails if the project is saved again within a while.
+func (f *watched) calm(key string) {
+	f.t.Helper()
+	n := f.count(key)
+	time.Sleep(300 * time.Millisecond)
+	if now := f.count(key); now != n {
+		f.t.Errorf("%s was saved %d times more", key, now-n)
+	}
+}
+
+const quick = 30 * time.Millisecond
+
+func TestSavesOnStart(t *testing.T) {
+	t.Parallel()
+	f := watch(t, quick, never, never, "notes/", "AGENTS.md")
+	f.wait(app, 1)
+	f.calm(app)
+}
+
+func TestSavesAfterAChange(t *testing.T) {
+	t.Parallel()
+	for _, rel := range []string{"notes/a", "AGENTS.md", "docs/plan.md"} {
+		f := watch(t, quick, never, never, "notes/", "AGENTS.md", "docs/plan.md")
+		f.wait(app, 1)
+		f.write(rel)
+		f.wait(app, 2)
+	}
+}
+
+func TestOtherFilesDoNotCount(t *testing.T) {
+	t.Parallel()
+	f := watch(t, quick, never, never, "notes/", "AGENTS.md")
+	f.wait(app, 1)
+	f.write("main.go")
+	f.write("AGENTS.md.swp")
+	f.write("notes-2/x")
+	f.write("notes/.DS_Store")
+	f.calm(app)
+}
+
+func TestSaveByRename(t *testing.T) {
+	t.Parallel()
+	f := watch(t, quick, never, never, "AGENTS.md")
+	f.wait(app, 1)
+	for n := 2; n < 5; n++ {
+		f.write("tmp")
+		if err := os.Rename(f.path("tmp"), f.path("AGENTS.md")); err != nil {
+			t.Fatal(err)
+		}
+		f.wait(app, n)
+		f.calm(app)
+	}
+}
+
+func TestNewSubfolderIsWatched(t *testing.T) {
+	t.Parallel()
+	f := watch(t, quick, never, never, "notes/")
+	f.wait(app, 1)
+	f.write("notes/new/deep/a")
+	f.wait(app, 2)
+	f.calm(app)
+	n := f.count(app)
+	f.write("notes/new/deep/a")
+	f.wait(app, n+1)
+}
+
+func TestRecreatedFolderIsWatched(t *testing.T) {
+	t.Parallel()
+	f := watch(t, quick, never, 200*time.Millisecond, "notes/")
+	f.wait(app, 1)
+	if err := os.Rename(f.path("notes"), f.path("away")); err != nil {
+		t.Fatal(err)
+	}
+	f.mkdir("notes")
+	time.Sleep(500 * time.Millisecond) // for one sweep
+	f.w.cfg.Log("sweeps end here")
+	watching := f.w.fs.WatchList()
+	if !slices.Contains(watching, f.path("notes")) {
+		t.Fatalf("watching %q", watching)
+	}
+	pending := func() bool { return slices.Contains(f.w.wait.Pending(), app) }
+	seen := false
+	for end := time.Now().Add(5 * time.Second); !seen && time.Now().Before(end); time.Sleep(time.Millisecond) {
+		f.write("notes/a")
+		seen = pending()
+	}
+	if !seen {
+		t.Error("a change in the new folder is not noticed")
+	}
+}
+
+func TestConstantEditsStillSave(t *testing.T) {
+	t.Parallel()
+	f := watch(t, 50*time.Millisecond, 200*time.Millisecond, never, "notes/")
+	f.wait(app, 1)
+	start := time.Now()
+	for f.count(app) < 2 && time.Since(start) < 5*time.Second {
+		f.write("notes/a")
+		time.Sleep(10 * time.Millisecond)
+	}
+	f.wait(app, 2)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if d := f.times[1].Sub(start); d < 50*time.Millisecond || d > 400*time.Millisecond {
+		t.Errorf("saved after %v", d)
+	}
+}
+
+func TestBusyStoreRetries(t *testing.T) {
+	t.Parallel()
+	f := watch(t, quick, never, never, "notes/")
+	f.wait(app, 1)
+	f.mu.Lock()
+	left := 3
+	f.fail = func(string) error {
+		if left--; left >= 0 {
+			return errors.New("busy")
+		}
+		return nil
+	}
+	f.mu.Unlock()
+	f.write("notes/a")
+	f.wait(app, 5)
+	f.calm(app)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.logs) != 1 || !strings.Contains(f.logs[0], "busy") { // not again for every try
+		t.Errorf("log = %q", f.logs)
+	}
+}
+
+func TestOverflowSchedulesEveryProject(t *testing.T) {
+	t.Parallel()
+	f := watch(t, quick, never, never, "notes/")
+	f.mu.Lock()
+	f.targets = append(f.targets, target("other", filepath.Dir(f.root)))
+	f.mu.Unlock()
+	f.wait(app, 1)
+	f.w.fs.Errors <- fsnotify.ErrEventOverflow
+	f.wait(app, 2)
+	f.wait("other", 1)
+	// Any other problem does not stop it either.
+	f.w.fs.Errors <- errors.New("something else")
+	f.write("notes/a")
+	f.wait(app, 3)
+}
+
+func TestNewlyTrackedPathWithoutRestart(t *testing.T) {
+	t.Parallel()
+	f := watch(t, quick, never, 150*time.Millisecond, "notes/")
+	f.wait(app, 1)
+	f.mkdir("more")
+	f.mu.Lock()
+	f.targets = []Target{target(app, f.root, "more/")}
+	f.mu.Unlock()
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		watching := f.w.fs.WatchList()
+		if slices.Equal(watching, []string{f.path("more")}) {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("watching %q", watching)
+		}
+	}
+}
+
+func TestSkipsWhatIsNeverSaved(t *testing.T) {
+	t.Parallel()
+	f := watch(t, quick, never, 100*time.Millisecond, "notes/")
+	f.mkdir("notes/checkout/.git")
+	f.mkdir("notes/checkout/src")
+	f.mkdir("notes/untracked/deep")
+	f.mu.Lock()
+	f.targets[0].Except = []string{"notes/untracked"}
+	f.mu.Unlock()
+	if err := os.Symlink(t.TempDir(), f.path("notes/link")); err != nil {
+		t.Fatal(err)
+	}
+	f.wait(app, 6)
+	if got := f.w.fs.WatchList(); !slices.Equal(got, []string{f.path("notes")}) {
+		t.Errorf("watching %q", got)
+	}
+}
+
+func TestStopSavesWhatIsPending(t *testing.T) {
+	t.Parallel()
+	f := watch(t, never, never, never, "notes/")
+	f.wait(app, 1)
+	f.write("notes/a")
+	if err := f.stop(); err != nil {
+		t.Error(err)
+	}
+	if n := f.count(app); n != 2 {
+		t.Errorf("saved %d times, want 2", n)
+	}
+
+	f = watch(t, never, never, never, "notes/")
+	f.wait(app, 1)
+	f.mu.Lock()
+	f.fail = func(string) error { return errors.New("no luck") }
+	f.mu.Unlock()
+	f.write("notes/a")
+	if err := f.stop(); err == nil || !strings.Contains(err.Error(), "no luck") {
+		t.Errorf("Run = %v, want the failed save", err)
+	}
+}
+
+func TestOneSaveAtATime(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	busy, most, saves := 0, 0, 0
+	root := t.TempDir()
+	var targets []Target
+	for i := range 5 {
+		targets = append(targets, target(fmt.Sprint(i), root))
+	}
+	w, err := New(Config{Quiet: time.Millisecond, Longest: never, Sweep: 20 * time.Millisecond,
+		Projects: func() ([]Target, error) { return targets, nil },
+		Save: func(string) error {
+			mu.Lock()
+			busy++
+			most, saves = max(most, busy), saves+1
+			mu.Unlock()
+			time.Sleep(5 * time.Millisecond)
+			mu.Lock()
+			busy--
+			mu.Unlock()
+			return nil
+		},
+	})
 	if err != nil {
-		t.Fatalf("New: %v", err)
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = w.Close() })
-
-	missing := filepath.Join(t.TempDir(), "nope", "overlay.md")
-	if err := w.Add(missing, "p"); err == nil {
-		t.Fatal("Add with missing parent dir should error")
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if err := w.Run(ctx); err != nil {
+		t.Error(err)
+	}
+	if most != 1 || saves < 5 {
+		t.Errorf("%d saves, %d at the same time", saves, most)
 	}
 }
 
-func TestWatcher_AddDedupsParentDir(t *testing.T) {
+func TestProjectsCannotBeRead(t *testing.T) {
 	t.Parallel()
-
-	dir := t.TempDir()
-	a := filepath.Join(dir, "a.md")
-	b := filepath.Join(dir, "b.md")
-	writeFile(t, a, "a")
-	writeFile(t, b, "b")
-
-	w, err := New(Config{Debounce: time.Second, OnSync: func(string) {}})
+	var logs []string
+	w, err := New(Config{Quiet: quick, Longest: never, Sweep: 20 * time.Millisecond,
+		Projects: func() ([]Target, error) { return nil, errors.New("busy store") },
+		Save:     func(string) error { return nil },
+		Log:      func(s string) { logs = append(logs, s) },
+	})
 	if err != nil {
-		t.Fatalf("New: %v", err)
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = w.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := w.Run(ctx); err != nil || len(logs) < 2 || !strings.Contains(logs[0], "busy store") {
+		t.Errorf("Run = %v, log = %q", err, logs)
+	}
+}
 
-	if err := w.Add(a, "p"); err != nil {
-		t.Fatalf("Add a: %v", err)
-	}
-	// Second file in the same dir must not error on the dedup path.
-	if err := w.Add(b, "p"); err != nil {
-		t.Fatalf("Add b: %v", err)
+func TestNewNeedsItsFunctions(t *testing.T) {
+	t.Parallel()
+	if _, err := New(Config{}); err == nil {
+		t.Error("New accepted an empty Config")
 	}
 }

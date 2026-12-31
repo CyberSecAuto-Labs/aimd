@@ -4,165 +4,341 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
+	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+
+	"github.com/CyberSecAuto-Labs/aimd/internal/capture"
+	"github.com/CyberSecAuto-Labs/aimd/internal/history"
+	"github.com/CyberSecAuto-Labs/aimd/internal/projfs"
 )
 
-// Event is one change notification surfaced to the caller's UI (the live log).
-type Event struct {
-	ProjectKey string
-	Path       string // the overlay file that changed
-	Time       time.Time
-}
-
-// Config configures a Watcher.
+// Config says what to watch and what to do about it.
 type Config struct {
-	// Debounce is the quiet period each project waits, after its last change,
-	// before OnSync runs. Each change resets the timer. The caller owns the
-	// default (cmd/watch uses 300s); this package does not impose one.
-	Debounce time.Duration
-	// OnChange is called for every watched-file change (the live log). May be nil.
-	OnChange func(Event)
-	// OnSync is called when a project's debounce window elapses. Required.
-	OnSync func(projectKey string)
+	// Projects returns what to watch. It is read again on every sweep.
+	Projects func() ([]Target, error)
+	// Save saves one project. It is never called twice at a time. After an error it is
+	// called again later.
+	Save func(key string) error
+	// Quiet is how long a project must not change before it is saved, Longest how long
+	// it can wait during constant changes. Every Sweep, all projects are saved, because
+	// changes can be missed.
+	Quiet, Longest, Sweep time.Duration
+	Log                   func(string) // may be nil
 }
 
-// Watcher wraps fsnotify and routes file-change events into a per-project
-// debouncer. To survive editors that save via atomic rename (which drops an
-// fsnotify watch on the individual file), it watches the parent directory of
-// each registered overlay file and filters events down to the registered set.
+// Target is a project to watch.
+type Target struct {
+	Key, Root string
+	Tracked   []history.Tracked
+	Except    []string // untracked inside tracked folders
+}
+
+// Watcher saves projects some time after they changed. What it notices only decides
+// when to save, never what: a save looks at everything itself.
 type Watcher struct {
-	fsw       *fsnotify.Watcher
-	debouncer *Debouncer
-	onChange  func(Event)
+	cfg  Config
+	fs   *fsnotify.Watcher
+	wait *Debouncer
+	todo *todo
 
-	mu       sync.Mutex
-	files    map[string]string // cleaned absolute path -> projectKey
-	watchedD map[string]bool   // parent dirs already passed to fsnotify.Add
+	// Used by Run only.
+	targets []Target
+	folders map[string]fs.FileInfo // the watched folders, and which ones they were
 }
 
-// New creates the fsnotify watcher and the per-project debouncer. cfg.OnSync is
-// required; New returns an error if it is nil.
+// New returns a watcher that starts with Run.
 func New(cfg Config) (*Watcher, error) {
-	if cfg.OnSync == nil {
-		return nil, errors.New("watcher: Config.OnSync is required")
+	if cfg.Projects == nil || cfg.Save == nil || cfg.Sweep <= 0 {
+		return nil, errors.New("the watcher needs projects, a way to save them, and a time between sweeps")
 	}
-
-	fsw, err := fsnotify.NewWatcher()
+	if cfg.Log == nil {
+		cfg.Log = func(string) {}
+	}
+	notify, err := fsnotify.NewWatcher()
 	if err != nil {
-		return nil, fmt.Errorf("create fsnotify watcher: %w", err)
+		return nil, fmt.Errorf("watching folders: %w", err)
 	}
-
-	w := &Watcher{
-		fsw:      fsw,
-		onChange: cfg.OnChange,
-		files:    make(map[string]string),
-		watchedD: make(map[string]bool),
-	}
-	w.debouncer = NewDebouncer(cfg.Debounce, cfg.OnSync)
+	w := &Watcher{cfg: cfg, fs: notify, todo: newTodo(), folders: map[string]fs.FileInfo{}}
+	w.wait = NewDebouncer(cfg.Quiet, cfg.Longest, w.todo.add)
 	return w, nil
 }
 
-// Add starts watching one overlay file under the given project key. It registers
-// the file's parent directory with fsnotify (deduplicating so each directory is
-// added at most once) and records the cleaned absolute path so the event loop
-// can filter to registered files. The parent directory must exist.
-func (w *Watcher) Add(path, projectKey string) error {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return fmt.Errorf("resolve absolute path for %q: %w", path, err)
-	}
-	abs = filepath.Clean(abs)
-	dir := filepath.Dir(abs)
-
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	w.files[abs] = projectKey
-
-	if !w.watchedD[dir] {
-		if err := w.fsw.Add(dir); err != nil {
-			delete(w.files, abs)
-			return fmt.Errorf("watch directory %q: %w", dir, err)
-		}
-		w.watchedD[dir] = true
-	}
-	return nil
-}
-
-// Run drives the event loop, blocking until ctx is cancelled. On every
-// Write/Create/Rename/Remove event whose cleaned path is a registered overlay
-// file, it emits OnChange and resets that project's debounce timer.
-//
-// When ctx is cancelled, Run FLUSHES the debouncer — running OnSync once for
-// every project with a pending change — before returning. This is the
-// "flush pending timers before exit" mechanism: cmd/watch derives ctx
-// from signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM), so SIGINT/SIGTERM
-// cancel ctx and thereby trigger the flush. This package stays signal-agnostic.
+// Run saves every project, then watches until ctx ends. Then it saves what has
+// changed since, and returns an error if that did not work.
 func (w *Watcher) Run(ctx context.Context) error {
-	const relevant = fsnotify.Write | fsnotify.Create | fsnotify.Rename | fsnotify.Remove
+	defer func() { _ = w.fs.Close() }()
+	var failed error
+	saved := make(chan struct{})
+	go func() {
+		defer close(saved)
+		failed = w.save()
+	}()
 
-	for {
+	w.sweep()
+	tick := time.NewTicker(w.cfg.Sweep)
+	defer tick.Stop()
+	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
-			w.debouncer.Flush()
-			return nil
+		case <-tick.C:
+			w.sweep()
+		case e := <-w.fs.Events:
+			w.event(e)
+		case err := <-w.fs.Errors:
+			w.problem(err)
+		}
+	}
 
-		case event, ok := <-w.fsw.Events:
-			if !ok {
-				w.debouncer.Flush()
-				return nil
-			}
-			if event.Op&relevant == 0 {
-				continue
-			}
-			w.handleEvent(event.Name)
+	// The last changes may still be on their way.
+	for late := time.After(100 * time.Millisecond); late != nil; {
+		select {
+		case e := <-w.fs.Events:
+			w.event(e)
+		case err := <-w.fs.Errors:
+			w.problem(err)
+		case <-late:
+			late = nil
+		}
+	}
+	w.todo.lastRound()
+	w.wait.Flush()
+	w.todo.close()
+	<-saved
+	return failed
+}
 
-		case err, ok := <-w.fsw.Errors:
-			if !ok {
-				w.debouncer.Flush()
-				return nil
-			}
-			if err != nil {
-				w.debouncer.Flush()
-				return fmt.Errorf("fsnotify error: %w", err)
-			}
+// save works through the to-do list, one project at a time.
+func (w *Watcher) save() error {
+	var failed error
+	logged := map[string]string{} // so that a lasting problem is not logged at every try
+	for {
+		key, ok := w.todo.next()
+		if !ok {
+			return failed
+		}
+		err := w.cfg.Save(key)
+		if err == nil {
+			delete(logged, key)
+			continue
+		}
+		if !w.todo.again(func() { w.wait.Trigger(key) }) {
+			failed = errors.Join(failed, fmt.Errorf("saving %s: %w", key, err))
+		} else if logged[key] != err.Error() {
+			logged[key] = err.Error()
+			w.cfg.Log(fmt.Sprintf("saving %s failed, trying again soon: %v", key, err))
 		}
 	}
 }
 
-// handleEvent looks up the changed path in the registered set and, if it is a
-// watched overlay file, emits OnChange and triggers the debouncer.
-func (w *Watcher) handleEvent(name string) {
-	abs, err := filepath.Abs(name)
-	if err != nil {
-		return
+// sweep renews the watches, then saves every project. In this order, nothing that
+// changes in between is missed.
+func (w *Watcher) sweep() {
+	w.renew()
+	for _, t := range w.targets {
+		w.todo.add(t.Key)
 	}
-	abs = filepath.Clean(abs)
-
-	w.mu.Lock()
-	key, ok := w.files[abs]
-	w.mu.Unlock()
-	if !ok {
-		return
-	}
-
-	if w.onChange != nil {
-		w.onChange(Event{ProjectKey: key, Path: abs, Time: time.Now()})
-	}
-	w.debouncer.Trigger(key)
 }
 
-// Close stops the debouncer (dropping any unfired timers without running OnSync)
-// and releases the fsnotify watcher's resources. Call Run with a cancellable ctx
-// to flush pending syncs before Close.
-func (w *Watcher) Close() error {
-	w.debouncer.Stop()
-	if err := w.fsw.Close(); err != nil {
-		return fmt.Errorf("close fsnotify watcher: %w", err)
+// problem deals with an error of the event system. Events may be lost, so every
+// project counts as changed.
+func (w *Watcher) problem(err error) {
+	if !errors.Is(err, fsnotify.ErrEventOverflow) {
+		w.cfg.Log("watching for changes: " + err.Error())
 	}
-	return nil
+	w.renew()
+	for _, t := range w.targets {
+		w.wait.Trigger(t.Key)
+	}
+}
+
+// renew reads the list of projects and watches their folders. A folder that was
+// moved away and made again has lost its watch.
+func (w *Watcher) renew() {
+	targets, err := w.cfg.Projects()
+	if err != nil {
+		w.cfg.Log("reading the list of projects: " + err.Error())
+		targets = w.targets
+	}
+	w.targets = targets
+	wanted := map[string]bool{}
+	for _, t := range targets {
+		for _, tracked := range t.Tracked {
+			dir := filepath.Join(t.Root, filepath.FromSlash(tracked.Path))
+			if !tracked.Dir {
+				w.watch(filepath.Dir(dir), wanted)
+				continue
+			}
+			w.tree(t, dir, wanted)
+		}
+	}
+	for _, dir := range slices.Collect(maps.Keys(w.folders)) {
+		if !wanted[dir] {
+			w.forget(dir)
+		}
+	}
+}
+
+// tree watches dir and the folders below it, except those that are never saved.
+func (w *Watcher) tree(t Target, dir string, wanted map[string]bool) {
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return nil //nolint:nilerr // a save reports what cannot be read
+		}
+		if _, saved := t.has(p); !saved {
+			return fs.SkipDir
+		}
+		if p != t.Root && isCheckout(p) {
+			return fs.SkipDir
+		}
+		w.watch(p, wanted)
+		return nil
+	})
+}
+
+func (w *Watcher) watch(dir string, wanted map[string]bool) {
+	if wanted[dir] {
+		return
+	}
+	now, err := os.Lstat(dir)
+	if err != nil || !now.IsDir() {
+		return
+	}
+	wanted[dir] = true
+	if old, ok := w.folders[dir]; ok {
+		if os.SameFile(old, now) {
+			return
+		}
+		w.forget(dir)
+	}
+	if err := w.fs.Add(dir); err != nil {
+		w.cfg.Log(fmt.Sprintf("changes in %s are only saved every %v: %v", dir, w.cfg.Sweep, err))
+		return
+	}
+	w.folders[dir] = now
+}
+
+func (w *Watcher) forget(dir string) {
+	_ = w.fs.Remove(dir) // most likely it is gone already
+	delete(w.folders, dir)
+}
+
+func (w *Watcher) event(e fsnotify.Event) {
+	if !e.Has(fsnotify.Write | fsnotify.Create | fsnotify.Rename | fsnotify.Remove) {
+		return
+	}
+	if e.Has(fsnotify.Rename | fsnotify.Remove) {
+		if _, ok := w.folders[e.Name]; ok {
+			w.forget(e.Name)
+		}
+	}
+	for _, t := range w.targets {
+		inFolder, saved := t.has(e.Name)
+		if !saved {
+			continue
+		}
+		if inFolder && e.Has(fsnotify.Create) {
+			w.tree(t, e.Name, map[string]bool{})
+		}
+		w.wait.Trigger(t.Key)
+	}
+}
+
+// has reports whether the file at full belongs to what is saved of a project, and
+// whether that is because of a tracked folder.
+func (t Target) has(full string) (inFolder, saved bool) {
+	rel, err := filepath.Rel(t.Root, full)
+	if err != nil {
+		return false, false
+	}
+	rel = filepath.ToSlash(rel)
+	if capture.Ignorable(rel) || slices.ContainsFunc(t.Except, func(x string) bool { return below(rel, x) }) {
+		return false, false
+	}
+	for _, tracked := range t.Tracked {
+		if below(rel, tracked.Path) {
+			inFolder, saved = inFolder || tracked.Dir, true
+		}
+	}
+	return inFolder, saved
+}
+
+func below(p, dir string) bool {
+	if projfs.FoldsNames {
+		p, dir = projfs.Fold(p), projfs.Fold(dir)
+	}
+	return p == dir || strings.HasPrefix(p, dir+"/")
+}
+
+func isCheckout(dir string) bool {
+	_, err := os.Lstat(filepath.Join(dir, ".git"))
+	return err == nil
+}
+
+// todo is the list of projects to save, in order and without repeats.
+type todo struct {
+	mu           sync.Mutex
+	changed      *sync.Cond
+	keys         []string
+	last, closed bool
+}
+
+func newTodo() *todo {
+	q := &todo{}
+	q.changed = sync.NewCond(&q.mu)
+	return q
+}
+
+func (q *todo) add(key string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !slices.Contains(q.keys, key) {
+		q.keys = append(q.keys, key)
+		q.changed.Signal()
+	}
+}
+
+// next waits for a project. ok is false once the list is closed and empty.
+func (q *todo) next() (key string, ok bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for len(q.keys) == 0 {
+		if q.closed {
+			return "", false
+		}
+		q.changed.Wait()
+	}
+	key, q.keys = q.keys[0], q.keys[1:]
+	return key, true
+}
+
+// again plans another try, unless this is the last round.
+func (q *todo) again(try func()) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.last {
+		return false
+	}
+	try()
+	return true
+}
+
+func (q *todo) lastRound() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.last = true
+}
+
+func (q *todo) close() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.closed = true
+	q.changed.Broadcast()
 }
