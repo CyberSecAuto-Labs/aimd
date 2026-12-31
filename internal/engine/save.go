@@ -11,6 +11,7 @@ import (
 	"github.com/CyberSecAuto-Labs/aimd/internal/hide"
 	"github.com/CyberSecAuto-Labs/aimd/internal/history"
 	"github.com/CyberSecAuto-Labs/aimd/internal/home"
+	"github.com/CyberSecAuto-Labs/aimd/internal/projfs"
 )
 
 // Report is what a command did.
@@ -28,6 +29,8 @@ type Report struct {
 	// the project would replace. Only Track sets it.
 	OnBranches map[string][]string
 	Warnings   []string
+	// Kept lists what earlier restores replaced and aimd could not save.
+	Kept []projfs.Leftover
 }
 
 // Save saves the tracked files of a project. verb is recorded with the save.
@@ -37,7 +40,7 @@ func (e *Engine) Save(p Project, verb string) (Report, error) {
 		return Report{Project: p}, err
 	}
 	defer s.end()
-	if !s.saved {
+	if !s.inStore {
 		return Report{Project: s.p}, fmt.Errorf("%s: %w; use `aimd track` first", s.p.Root, ErrNotTracked)
 	}
 	return s.save(s.info, verb, true)
@@ -47,7 +50,11 @@ func (e *Engine) Save(p Project, verb string) (Report, error) {
 // the save: what comes before can be thrown away, what comes after can be redone.
 // partial goes on if some tracked paths cannot be hidden from git.
 func (s *session) save(info history.Info, verb string, partial bool) (Report, error) {
-	r := Report{Project: s.p, Commit: s.head}
+	kept, err := s.tidy()
+	r := Report{Project: s.p, Commit: s.head, Kept: kept}
+	if err != nil {
+		return r, err
+	}
 
 	// Hide first. What is no longer tracked stays hidden until that is saved.
 	both := info.Tracked
@@ -63,7 +70,6 @@ func (s *session) save(info history.Info, verb string, partial bool) (Report, er
 		return r, err
 	}
 
-	var err error
 	r.Result, err = capture.Scan(capture.Input{
 		Dir: s.dir, Info: info, Last: s.files, Answers: s.record.Answers[s.p.Key],
 		Ask: s.e.Ask, Write: s.e.Store.WriteBlob, Step: s.e.Step,
@@ -84,15 +90,31 @@ func (s *session) save(info history.Info, verb string, partial bool) (Report, er
 	if err := s.e.step("commit"); err != nil {
 		return r, err
 	}
-	at, made, err := s.e.Store.Commit(history.Change{Key: s.p.Key, Info: info, Files: r.Result.Files, Verb: verb, Machine: s.e.Machine})
+	r.Made, err = s.commit(info, r.Result.Files, verb)
+	r.Commit = s.head
 	if err != nil {
-		return r, fmt.Errorf("saving: %w", err)
-	}
-	r.Commit, r.Made = at, made
-	if err := s.e.step("committed"); err != nil {
 		return r, err
 	}
 	return r, s.finish(&r, info, both)
+}
+
+// commit records files as the last save of the project.
+func (s *session) commit(info history.Info, files history.Tree, verb string) (made bool, err error) {
+	change := history.Change{Key: s.p.Key, Info: info, Files: files, Verb: verb, Machine: s.e.Machine}
+	at, made, err := s.e.Store.Commit(change)
+	if err == nil && !made && verb != backupVerb {
+		// The same files as in a backup, but now they are the last save.
+		var newest bool
+		if _, newest, err = s.e.Store.LastSave(s.p.Key, backupVerb); err == nil && !newest {
+			change.Again = true
+			at, made, err = s.e.Store.Commit(change)
+		}
+	}
+	if err != nil {
+		return false, fmt.Errorf("saving: %w", err)
+	}
+	s.head, s.info, s.files = at, info, files
+	return made, s.e.step("committed")
 }
 
 // finish does what can be done again at any time after a save.
@@ -112,20 +134,25 @@ func (s *session) finish(r *Report, info history.Info, hidden []history.Tracked)
 			return fmt.Errorf("saved, but looking into the project's git failed: %w", err)
 		}
 	}
+	r.Push, r.PushProblem, err = s.publish()
+	return err
+}
+
+// publish refreshes the readable copies and pushes.
+func (s *session) publish() (state history.PushState, problem string, err error) {
 	if err := s.e.step("copies"); err != nil {
-		return err
+		return state, "", err
 	}
 	if err := s.e.Store.RefreshCopies(); err != nil {
-		return fmt.Errorf("saved, but: %w", err)
+		return state, "", fmt.Errorf("saved, but: %w", err)
 	}
 	if err := s.e.step("push"); err != nil {
-		return err
+		return state, "", err
 	}
-	if r.Push, err = s.e.Store.Push(); err != nil {
-		return fmt.Errorf("saved, but not pushed: %w", err)
+	if state, err = s.e.Store.Push(); err != nil {
+		return state, "", fmt.Errorf("saved, but not pushed: %w", err)
 	}
-	r.PushProblem = s.e.Store.PushProblem()
-	return s.e.step("done")
+	return state, s.e.Store.PushProblem(), s.e.step("done")
 }
 
 // hide hides paths from git and notes those that stay visible, if that is allowed.

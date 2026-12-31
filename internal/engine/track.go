@@ -125,16 +125,16 @@ func (e *Engine) Untrack(given string) (Report, error) {
 		return Report{Project: p}, err
 	}
 	defer s.end()
-	if !s.saved {
+	if !s.inStore {
 		return Report{Project: s.p}, fmt.Errorf("%s: %w", given, ErrNotTracked)
 	}
 	if spelled, err := s.dir.Spelling(rel); err == nil {
 		rel = spelled
 	}
 
-	info := s.info
+	info, before := s.info, len(s.info.Tracked)
 	info.Tracked = slices.DeleteFunc(slices.Clone(info.Tracked), func(t history.Tracked) bool { return rel == "" || under(t.Path, rel) })
-	inFolder := len(info.Tracked) == len(s.info.Tracked) && covered(info, rel) &&
+	inFolder := len(info.Tracked) == before && covered(info, rel) &&
 		!slices.ContainsFunc(info.Except, func(x string) bool { return under(rel, x) })
 	info.Except = slices.DeleteFunc(slices.Clone(info.Except), func(x string) bool {
 		return !covered(info, x) || (inFolder && under(x, rel))
@@ -144,7 +144,7 @@ func (e *Engine) Untrack(given string) (Report, error) {
 	}
 	// Also when it is not tracked: an earlier try may have been stopped half-way.
 	r, err := s.save(info, "untrack", true)
-	if err == nil && !inFolder && len(info.Tracked) == len(s.info.Tracked) {
+	if err == nil && !inFolder && len(info.Tracked) == before {
 		err = fmt.Errorf("%s: %w", given, ErrNotTracked)
 	}
 	return r, err

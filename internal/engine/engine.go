@@ -33,6 +33,8 @@ type Engine struct {
 	LockWait time.Duration
 	// Step runs between any two effects. Tests stop there; otherwise it is nil.
 	Step func(name string) error
+
+	canSwap func(d *projfs.Dir, rels []string) error // for tests
 }
 
 func (e *Engine) step(name string) error {
@@ -58,13 +60,32 @@ type session struct {
 	head    history.CommitID
 	info    history.Info
 	files   history.Tree
-	saved   bool // the project is in the store
+	inStore bool // the project has saves
 	release func()
 }
 
 // begin takes the lock, then finds the project at path as it is now. The rest of
 // the command works on that folder, even if another one takes its place.
-func (e *Engine) begin(path string) (_ *session, err error) {
+func (e *Engine) begin(path string) (*session, error) {
+	s, err := e.enter()
+	if err != nil {
+		return nil, err
+	}
+	if s.p, _, err = e.find(path, s.record); err == nil {
+		err = s.open()
+	}
+	if err == nil {
+		err = s.checkFolder()
+	}
+	if err != nil {
+		s.end()
+		return nil, err
+	}
+	return s, nil
+}
+
+// enter takes the lock and looks at the store.
+func (e *Engine) enter() (_ *session, err error) {
 	wait := e.LockWait
 	if wait == 0 {
 		wait = lock.DefaultTimeout
@@ -85,39 +106,41 @@ func (e *Engine) begin(path string) (_ *session, err error) {
 	if s.record, err = home.LoadRecord(e.Home); err != nil {
 		return nil, fmt.Errorf("loading what aimd knows about this machine: %w", err)
 	}
-	if s.p, _, err = e.find(path, s.record); err != nil {
-		return nil, err
-	}
-	if err := e.checkPlace(s.p.Root); err != nil {
-		return nil, err
-	}
 	if s.head, err = e.Store.Head(); err != nil {
 		return nil, fmt.Errorf("the private store: %w", err)
 	}
-	s.info, s.files, err = e.Store.Load(s.head, s.p.Key)
+	return s, nil
+}
+
+// open opens the folder of the project s.p and loads its last save.
+func (s *session) open() (err error) {
+	if err := s.e.checkPlace(s.p.Root); err != nil {
+		return err
+	}
+	s.info, s.files, err = s.e.Store.Load(s.head, s.p.Key)
 	switch {
 	case errors.Is(err, history.ErrNothingSaved):
 		s.info = history.Info{Key: s.p.Key, Name: s.p.Name}
 	case err != nil:
-		return nil, fmt.Errorf("the private store: %w", err)
+		return fmt.Errorf("the private store: %w", err)
 	default:
-		s.saved = true
+		s.inStore = true
 	}
 	if s.p.RemoteURL != "" {
 		s.info.RemoteURL = s.p.RemoteURL
 	}
 	if s.dir, err = projfs.Open(s.p.Root, s.p.gitDir); err != nil {
-		return nil, fmt.Errorf("opening the project: %w", err)
+		return fmt.Errorf("opening the project: %w", err)
 	}
-	s.dir.Step, s.dir.Now = e.Step, e.now
-	return s, s.checkFolder()
+	s.dir.Step, s.dir.Now = s.e.Step, s.e.now
+	return nil
 }
 
 // checkFolder makes sure that the open folder is the recorded one.
 func (s *session) checkFolder() error {
 	place, known := s.record.Projects[s.p.Key]
 	if !known {
-		if s.saved {
+		if s.inStore {
 			return fmt.Errorf("%w: it has saved files, but this machine has no record of its folder; run `aimd relocate` in it", ErrMoved)
 		}
 		return nil
