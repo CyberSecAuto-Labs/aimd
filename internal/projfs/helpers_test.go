@@ -1,6 +1,7 @@
 package projfs_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -104,7 +105,15 @@ func (f *fixture) prove(rel, content string) history.Proof {
 func note(rel string) projfs.Note { return projfs.Note{Key: key, Path: rel, At: replacedAt} }
 
 func (f *fixture) replace(rel, content string, p history.Proof) (projfs.Outcome, error) {
-	return f.dir.Replace(rel, projfs.Content{Bytes: []byte(content)}, p, f.store.Verify, note(rel))
+	return f.replaceWith(rel, projfs.Content{Bytes: []byte(content)}, p, f.store.Verify, note(rel))
+}
+
+func (f *fixture) replaceWith(rel string, c projfs.Content, p history.Proof, verify func(history.Proof) error, n projfs.Note) (projfs.Outcome, error) {
+	out, err := f.dir.Replace(rel, c, p, verify, n)
+	if err != nil {
+		return out, fmt.Errorf("replace: %w", err)
+	}
+	return out, nil
 }
 
 func (f *fixture) leftovers() []projfs.Leftover {

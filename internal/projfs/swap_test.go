@@ -227,11 +227,11 @@ func TestReplaceNeedsProof(t *testing.T) {
 		"another path":    func() error { _, err := f.replace("a", "new", f.prove("b", "current")); return err },
 		"another content": func() error { _, err := f.replace("a", "new", f.prove("a", "older")); return err },
 		"failed check": func() error {
-			_, err := f.dir.Replace("a", projfs.Content{Bytes: []byte("new")}, good, refuse, note("a"))
+			_, err := f.replaceWith("a", projfs.Content{Bytes: []byte("new")}, good, refuse, note("a"))
 			return err
 		},
 		"another note": func() error {
-			_, err := f.dir.Replace("a", projfs.Content{Bytes: []byte("new")}, good, f.store.Verify, note("b"))
+			_, err := f.replaceWith("a", projfs.Content{Bytes: []byte("new")}, good, f.store.Verify, note("b"))
 			return err
 		},
 	} {
