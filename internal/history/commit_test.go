@@ -64,6 +64,23 @@ func TestCommitUnchangedMakesNone(t *testing.T) {
 	}
 }
 
+func TestCommitIgnoresTheOrderOfPaths(t *testing.T) {
+	t.Parallel()
+	s := newStore(t, testkit.NewRemote(t))
+	c := change(t, s, key, map[string]string{"a": "1"})
+	c.Info.Tracked = []history.Tracked{{Path: "b"}, {Path: "a"}}
+	c.Info.Except = []string{"d", "c"}
+	id, _, err := s.Commit(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Info.Tracked = []history.Tracked{{Path: "a"}, {Path: "b"}}
+	c.Info.Except = []string{"c", "d"}
+	if got, made, err := s.Commit(c); err != nil || made || got != id {
+		t.Errorf("Commit = %s, %v, %v; want %s, false", got, made, err, id)
+	}
+}
+
 func TestCommitReplacesTheWholeProject(t *testing.T) {
 	t.Parallel()
 	s := newStore(t, testkit.NewRemote(t))

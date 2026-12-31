@@ -77,9 +77,10 @@ func (s *Store) after(before map[string]entry, c Change) (map[string]entry, erro
 	}
 	info := c.Info
 	info.Format = format
-	if info.Tracked == nil {
-		info.Tracked = []Tracked{}
-	}
+	// The order has no meaning, so it must not look like a change.
+	info.Tracked = append([]Tracked{}, info.Tracked...)
+	slices.SortFunc(info.Tracked, func(a, b Tracked) int { return strings.Compare(a.Path, b.Path) })
+	info.Except = slices.Sorted(slices.Values(info.Except))
 	if err := checkInfo(info); err != nil {
 		return nil, err
 	}
