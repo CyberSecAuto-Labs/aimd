@@ -18,6 +18,7 @@ type Change struct {
 	Files         Tree
 	Verb, Machine string
 	Remove        bool // take the project out of the store instead
+	Again         bool // make a save also if nothing changed
 }
 
 // Commit saves c on top of the last save. Nothing else in the store can end up in
@@ -39,7 +40,7 @@ func (s *Store) Commit(c Change) (CommitID, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	if maps.Equal(before, want) {
+	if maps.Equal(before, want) && !c.Again {
 		return parent, false, nil
 	}
 	tree, err := s.buildTree(parent, before, want)

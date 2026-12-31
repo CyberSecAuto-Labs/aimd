@@ -280,6 +280,9 @@ func (s *Store) refuseOld(at CommitID) error {
 	return nil
 }
 
+// BlobID returns the ID content has in the store, without saving it.
+func (s *Store) BlobID(content []byte) BlobID { return s.blobID(content) }
+
 // Dir returns the store's folder.
 func (s *Store) Dir() string { return s.dir }
 
