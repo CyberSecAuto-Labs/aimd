@@ -26,8 +26,8 @@ import (
 //
 //	AIMD_SEQ_SEED=17 go test -run TestRandomSequences ./internal/engine
 //
-// runs one sequence again, and AIMD_SEQ_COUNT sets how many there are. Put the steps that a failure prints into a file in
-// testdata/sequences, where they run every time.
+// runs one sequence again, and AIMD_SEQ_COUNT sets how many there are. Put the steps
+// that a failure prints into a file in testdata/sequences, where they run every time.
 
 const (
 	sequences   = 200
@@ -239,6 +239,7 @@ func (m *model) remember(s *side) {
 // savedAfter returns what a save should lead to.
 func (m *model) savedAfter(s *side, yes bool) files {
 	want, known := maps.Clone(s.saved), m.answered(s)
+	maps.Copy(want, s.last) // what is held back stays as last saved, not as backed up
 	for p := range want {
 		if !anyAbove(p, s.tracked) {
 			delete(want, p)
@@ -466,6 +467,10 @@ func (m *model) checkKept(s *side) {
 	}
 }
 
+func without(paths []string, path string) []string {
+	return slices.DeleteFunc(slices.Clone(paths), func(p string) bool { return p == path })
+}
+
 func (m *model) tracking(s *side, st step) {
 	there := slices.ContainsFunc(slices.Collect(maps.Keys(s.disk)), func(p string) bool { return below(p, st.path) })
 	is := s.covers(st.path)
@@ -473,16 +478,15 @@ func (m *model) tracking(s *side, st step) {
 		st.do == "untrack" && !is {
 		return // nothing to do, or refused, which other tests check
 	}
-	if st.do == "track" {
-		if slices.Contains(s.except, st.path) {
-			s.except = slices.DeleteFunc(slices.Clone(s.except), func(p string) bool { return p == st.path })
-		} else {
-			s.tracked = append(slices.Clone(s.tracked), st.path)
-		}
-	} else if slices.Contains(s.tracked, st.path) {
-		s.tracked = slices.DeleteFunc(slices.Clone(s.tracked), func(p string) bool { return p == st.path })
+	switch {
+	case st.do == "track" && slices.Contains(s.except, st.path):
+		s.except = without(s.except, st.path)
+	case st.do == "track":
+		s.tracked = append(slices.Clone(s.tracked), st.path)
+	case slices.Contains(s.tracked, st.path):
+		s.tracked = without(s.tracked, st.path)
 		s.except = slices.DeleteFunc(slices.Clone(s.except), func(p string) bool { return below(p, st.path) })
-	} else {
+	default:
 		s.except = append(slices.Clone(s.except), st.path)
 	}
 	m.saving(s, m.savedAfter(s, false), func(e *engine.Engine) (engine.Report, error) {
@@ -503,29 +507,7 @@ func (m *model) restoring(s *side, st step) {
 		v := s.versions[st.n%len(s.versions)]
 		source, req.Version = v.files, v.id
 	}
-	known := m.answered(s)
-	want := maps.Clone(s.disk)
-	backup := maps.Clone(s.saved)
-	var over []replaced
-	found := st.do == "missing"
-	for p, c := range source {
-		switch now, there := s.disk[p]; {
-		case st.do == "missing":
-			if s.covers(p) && !there {
-				want[p] = c
-			}
-		case !below(p, st.path):
-		case there && now != c && path.Base(p) == ".env" && !known[p]:
-			found = true // stays, because it cannot be saved
-		default:
-			found = true
-			want[p] = c
-			if there && now != c {
-				over = append(over, replaced{p, now, m.w.Now.Add(24 * time.Hour)})
-				backup[p] = now
-			}
-		}
-	}
+	exp := m.expect(s, st, source)
 
 	e := m.w.Engine()
 	var r engine.RestoreReport
@@ -538,38 +520,80 @@ func (m *model) restoring(s *side, st step) {
 		return
 	}
 	stopped, err := m.command(e, op)
-	if !found {
+	if !exp.possible {
 		if err == nil && !stopped {
-			m.errorf("restored a path that is not in the version")
+			m.errorf("restored a path that is not in the version, or in an untracked folder")
 		}
 		return
 	}
 	if err != nil {
 		m.errorf("%v", err)
 	}
-	got := s.files()
-	for p := range want {
-		if c, there := got[p]; c != want[p] && (!stopped || c != s.disk[p] || there != (s.disk[p] != "")) {
-			m.errorf("%s is %q, want %q", p, c, want[p])
+	m.compareRestored(s, exp, stopped)
+	if !stopped {
+		if len(r.Late) != 0 {
+			m.errorf("late edits reported: %q", r.Late)
+		}
+		m.checkPushed(r.Push)
+	}
+}
+
+// expected is what a restore should come to.
+type expected struct {
+	possible     bool
+	disk, backup files
+	over         []replaced
+}
+
+func (m *model) expect(s *side, st step, source files) expected {
+	known := m.answered(s)
+	exp := expected{possible: st.do == "missing", disk: maps.Clone(s.disk), backup: maps.Clone(s.saved)}
+	except := s.except
+	if st.do != "missing" {
+		except = without(except, st.path) // tracked again
+		if anyAbove(st.path, except) {
+			return exp
 		}
 	}
-	for _, o := range over {
+	for p, c := range source {
+		switch now, there := s.disk[p]; {
+		case st.do == "missing":
+			if s.covers(p) && !there {
+				exp.disk[p] = c
+			}
+		case !below(p, st.path):
+		case anyAbove(p, except), there && now != c && path.Base(p) == ".env" && !known[p]:
+			exp.possible = true // stays: it is untracked, or cannot be saved
+		default:
+			exp.possible = true
+			exp.disk[p] = c
+			if there && now != c {
+				exp.over = append(exp.over, replaced{p, now, m.w.Now.Add(24 * time.Hour)})
+				exp.backup[p] = now
+			}
+		}
+	}
+	return exp
+}
+
+func (m *model) compareRestored(s *side, exp expected, stopped bool) {
+	got := s.files()
+	for p := range exp.disk {
+		if c, there := got[p]; c != exp.disk[p] && (!stopped || c != s.disk[p] || there != (s.disk[p] != "")) {
+			m.errorf("%s is %q, want %q", p, c, exp.disk[p])
+		}
+	}
+	for _, o := range exp.over {
 		if got[o.path] != o.content {
 			s.replaced = append(s.replaced, o)
 		}
 	}
 	saved := m.branch(s)
-	if !stopped && !maps.Equal(saved, backup) || stopped && !maps.Equal(saved, backup) && !maps.Equal(saved, s.saved) {
-		m.errorf("saved %q\nwant %q", saved, backup)
-	}
-	if !stopped && len(r.Late) != 0 {
-		m.errorf("late edits reported: %q", r.Late)
+	if !stopped && !maps.Equal(saved, exp.backup) || stopped && !maps.Equal(saved, exp.backup) && !maps.Equal(saved, s.saved) {
+		m.errorf("saved %q\nwant %q", saved, exp.backup)
 	}
 	s.disk = got
 	m.settle(s, saved)
-	if !stopped {
-		m.checkPushed(r.Push)
-	}
 }
 
 // lateEdit restores while an editor writes a file at one of the steps.
