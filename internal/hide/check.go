@@ -3,7 +3,10 @@ package hide
 import (
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,6 +21,9 @@ import (
 // need not exist.
 func Check(root string, paths []string) (visible []string, err error) {
 	for _, p := range paths {
+		if behindLink(root, p) {
+			continue // git never looks there
+		}
 		// Quiet mode, one path at a time: with -v, git also reports the rules that
 		// cancel hiding as a match.
 		_, err := git(root, nil, "check-ignore", "-q", "--no-index", "--", literal(p))
@@ -31,6 +37,18 @@ func Check(root string, paths []string) (visible []string, err error) {
 		}
 	}
 	return visible, nil
+}
+
+// behindLink reports whether p leads through a symlink. "notes/" does if notes is one.
+func behindLink(root, p string) bool {
+	for i, c := range p {
+		if c == '/' {
+			if fi, err := os.Lstat(filepath.Join(root, p[:i])); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // literal protects a path that starts with a colon, which has a meaning to Git.
