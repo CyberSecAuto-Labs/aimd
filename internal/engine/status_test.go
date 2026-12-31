@@ -176,10 +176,12 @@ func TestStatusSearchRules(t *testing.T) {
 		"the project's own":  func(f *testkit.Folder) { f.Write(".ignore", "*.log\n") },
 		"one line gone":      func(f *testkit.Folder) { f.Write(".ignore", strings.Replace(f.Read(".ignore"), "!/notes/**\n", "", 1)) },
 		"something else too": func(f *testkit.Folder) { f.Write(".ignore", f.Read(".ignore")+"*.log\n") },
+		// The next save adds a rule for it, but everything tracked is found already.
+		"something new to leave out": func(f *testkit.Folder) { f.Write("notes/.env", "TOKEN=1") },
 	} {
 		w := tracked(t)
 		change(w.Git)
-		if st := status(t, w, w.Git); (len(st.Warnings) == 0) != (name == "something else too") {
+		if st := status(t, w, w.Git); (len(st.Warnings) == 0) != strings.HasPrefix(name, "something") {
 			t.Errorf("%s: Warnings = %q", name, st.Warnings)
 		}
 	}
