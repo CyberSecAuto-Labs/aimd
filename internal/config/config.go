@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/CyberSecAuto-Labs/aimd/internal/home"
 )
 
 // ErrNotFound is returned by Load when the config file does not exist.
@@ -19,13 +21,13 @@ type Config struct {
 	LinkMode    string `json:"linkMode"`
 }
 
-// DefaultPath returns the default config file path: ~/.aimd/config.
+// DefaultPath returns the config file path inside aimd's folder.
 func DefaultPath() (string, error) {
-	home, err := os.UserHomeDir()
+	dir, err := home.Dir()
 	if err != nil {
-		return "", fmt.Errorf("determining home directory: %w", err)
+		return "", err //nolint:wrapcheck // already says what failed
 	}
-	return filepath.Join(home, ".aimd", "config"), nil
+	return filepath.Join(dir, "config"), nil
 }
 
 // Load reads config from the given path.
@@ -46,46 +48,12 @@ func Load(path string) (*Config, error) {
 	return &cfg, nil
 }
 
-// Save writes config to the given path atomically (write to temp file, then rename).
-// Creates parent directories if needed.
+// Save writes config to the given path in one step, creating parent folders if
+// needed.
 func Save(path string, cfg *Config) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("creating config directory: %w", err)
-	}
-
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encoding config: %w", err)
 	}
-	data = append(data, '\n')
-
-	// Write atomically: temp file in same directory, then rename.
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".aimd-config-*")
-	if err != nil {
-		return fmt.Errorf("creating temp file: %w", err)
-	}
-	tmpName := tmp.Name()
-
-	// Ensure temp file is cleaned up on any error.
-	var writeErr error
-	defer func() {
-		if writeErr != nil {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if _, err := tmp.Write(data); err != nil {
-		writeErr = fmt.Errorf("writing config: %w", err)
-		_ = tmp.Close()
-		return writeErr
-	}
-	if err := tmp.Close(); err != nil {
-		writeErr = fmt.Errorf("closing temp file: %w", err)
-		return writeErr
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		writeErr = fmt.Errorf("renaming config file into place: %w", err)
-		return writeErr
-	}
-	return nil
+	return home.WriteFile(path, append(data, '\n')) //nolint:wrapcheck // already says what failed
 }
