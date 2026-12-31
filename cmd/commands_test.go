@@ -333,6 +333,24 @@ func TestRelocateByName(t *testing.T) {
 	u.ok("save")
 }
 
+// A renamed repository has another address, so for aimd it is another project.
+func TestRemoteAddressChanged(t *testing.T) {
+	u := tracking(t)
+	testkit.Git(t, u.Git.Root, "remote", "set-url", "origin", "https://example.com/me/renamed.git")
+	if _, err := u.run("save"); err == nil || !strings.Contains(err.Error(), "aimd relocate") {
+		t.Errorf("save = %v, want the way out", err)
+	}
+	if _, err := u.run("relocate", "app"); err == nil || !strings.Contains(err.Error(), "`aimd remove app`, then `aimd track <path>`") {
+		t.Fatalf("relocate = %v, want the way out", err)
+	}
+	u.ok("remove", "app", "--yes")
+	u.ok("track", "AGENTS.md", "notes")
+	wantLines(t, u.ok("save"), "✓ Everything was saved already")
+	if got := testkit.Git(t, u.Git.Root, "status", "--porcelain", "AGENTS.md", "notes"); got != "" {
+		t.Errorf("Git sees %q", got)
+	}
+}
+
 func TestStatus(t *testing.T) {
 	u := tracking(t)
 	wantLines(t, u.ok("status"), "app: AGENTS.md, notes/", "✓ Everything is saved and pushed")
