@@ -1,6 +1,7 @@
 package history_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,6 +80,7 @@ func TestCommitIgnoresTheOrderOfPaths(t *testing.T) {
 	}
 	c.Info.Tracked = []history.Tracked{{Path: "a"}, {Path: "b"}}
 	c.Info.Except = []string{"c", "d"}
+	c.Parent = id
 	if got, made, err := s.Commit(c); err != nil || made || got != id {
 		t.Errorf("Commit = %s, %v, %v; want %s, false", got, made, err, id)
 	}
@@ -101,13 +103,14 @@ func TestCommitReplacesTheWholeProject(t *testing.T) {
 		t.Errorf("Load = %+v, %v", files, err)
 	}
 
-	c.Remove = true
+	c.Remove, c.Parent = true, head(t, s)
 	if _, made, err := s.Commit(c); err != nil || !made {
 		t.Fatal(made, err)
 	}
 	if keys, err := s.Keys(head(t, s)); err != nil || len(keys) != 1 || keys[0] != "other" {
 		t.Errorf("Keys after Remove = %q, %v", keys, err)
 	}
+	c.Parent = head(t, s)
 	if _, made, err := s.Commit(c); err != nil || made {
 		t.Errorf("removing again: made=%v, %v", made, err)
 	}
@@ -177,7 +180,7 @@ func TestCommitRefusesWhatGitCannotStore(t *testing.T) {
 			t.Errorf("Commit accepted the key %q", k)
 		}
 	}
-	missing := history.Change{Key: key, Files: history.Tree{"a": {Blob: history.BlobID(strings.Repeat("1", 40))}}}
+	missing := history.Change{Parent: head(t, s), Key: key, Files: history.Tree{"a": {Blob: history.BlobID(strings.Repeat("1", 40))}}}
 	if _, made, err := s.Commit(missing); err == nil || made {
 		t.Error("Commit accepted a blob the store does not have")
 	}
@@ -209,5 +212,21 @@ func TestRefreshCopiesRepairsAndRemoves(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(a), "b")); err == nil {
 		t.Error("b still has a readable copy")
+	}
+}
+
+// A save describes the whole project as it was read together with one commit. On top
+// of another one, it would undo what that one saved.
+func TestCommitOnlyOnTheExpectedSave(t *testing.T) {
+	t.Parallel()
+	s := newStore(t, testkit.NewRemote(t))
+	save(t, s, key, map[string]string{"a": "1"})
+	mine := change(t, s, key, map[string]string{"a": "2"})
+	other := save(t, s, key, map[string]string{"a": "1", "b": "1"})
+	if _, made, err := s.Commit(mine); !errors.Is(err, history.ErrStoreChanged) || made {
+		t.Errorf("Commit: made = %v, err = %v", made, err)
+	}
+	if head(t, s) != other {
+		t.Error("the branch moved")
 	}
 }

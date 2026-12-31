@@ -47,7 +47,7 @@ func TestStoreAddressRewriteIsRefused(t *testing.T) {
 		s := newStore(t, remote)
 		save(t, s, key, map[string]string{"a": "1"})
 		testkit.Git(t, s.Dir(), "config", "url."+second+"."+setting, remote)
-		if state, err := s.Push(); err == nil {
+		if state, err := s.Push(head(t, s)); err == nil || state != history.NotPushed {
 			t.Errorf("%s: Push = %v", setting, state)
 		}
 		if err := s.Wipe("laptop"); err == nil {
@@ -59,6 +59,22 @@ func TestStoreAddressRewriteIsRefused(t *testing.T) {
 		if refs := testkit.Git(t, second, "for-each-ref"); refs != "" {
 			t.Errorf("%s: the other repository received:\n%s", setting, refs)
 		}
+	}
+}
+
+// Git has a second file of settings for one folder, which --local does not list.
+func TestAddressRewriteInWorktreeSettings(t *testing.T) {
+	t.Parallel()
+	remote, second := testkit.NewRemote(t), testkit.NewRemote(t)
+	s := newStore(t, remote)
+	save(t, s, key, map[string]string{"a": "1"})
+	testkit.Git(t, s.Dir(), "config", "extensions.worktreeConfig", "true")
+	testkit.Git(t, s.Dir(), "config", "--worktree", "url."+second+".pushInsteadOf", remote)
+	if state, err := s.Push(head(t, s)); err == nil {
+		t.Errorf("Push = %v", state)
+	}
+	if refs := testkit.Git(t, second, "for-each-ref"); refs != "" {
+		t.Errorf("the other repository received:\n%s", refs)
 	}
 }
 
