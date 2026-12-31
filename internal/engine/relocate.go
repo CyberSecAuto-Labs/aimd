@@ -7,39 +7,56 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/CyberSecAuto-Labs/aimd/internal/hide"
 	"github.com/CyberSecAuto-Labs/aimd/internal/history"
+	"github.com/CyberSecAuto-Labs/aimd/internal/home"
 	"github.com/CyberSecAuto-Labs/aimd/internal/project"
 )
 
 // Relocate records that the project key is now in the folder newRoot, because it was
-// moved, or cloned again. The files stay as they are.
-func (e *Engine) Relocate(key, newRoot string) (Project, error) {
+// moved, or cloned again. The files stay as they are. The report says which ones git
+// shows there.
+func (e *Engine) Relocate(key, newRoot string) (Report, error) {
 	s, err := e.enter()
 	if err != nil {
-		return Project{}, err
+		return Report{}, err
 	}
 	defer s.end()
 	p, err := at(newRoot)
+	r := Report{Project: p}
 	if err != nil {
-		return p, err
+		return r, err
 	}
 	if err := s.mayBecome(p, key); err != nil {
-		return p, err
+		return r, err
 	}
 	p.Key = key
-	s.p = p
+	s.p, r.Project = p, p
 	if err := s.open(); err != nil {
-		return p, err
+		return r, err
 	}
+	r.Commit = s.head
 	// Hide before the first restore creates files there.
-	var r Report
 	if err := s.hide(&r, s.info.Tracked, true); err != nil {
-		return p, err
+		return r, err
+	}
+	if p.Git {
+		if r.InGit, err = hide.InProjectGit(p.Root, s.info.Tracked); err != nil {
+			return r, fmt.Errorf("looking into the project's git: %w", err)
+		}
+	}
+	if err := s.dir.AdoptPlain(); err != nil {
+		return r, fmt.Errorf("keeping replaced files out of git: %w", err)
 	}
 	if err := e.step("record"); err != nil {
-		return p, err
+		return r, err
 	}
-	return p, s.remember(s.record.Answers[key])
+	// Answers about secrets are about the files of one folder, not about its copies.
+	answers := s.record.Answers[key]
+	if _, ino := s.dir.ID(); s.record.Projects[key].Ino != ino {
+		answers = nil
+	}
+	return r, s.remember(answers)
 }
 
 // at describes the folder root, whatever is recorded about it.
@@ -85,9 +102,9 @@ func (s *session) mayBecome(p Project, key string) error {
 		if sharesGit(place, &p) {
 			return secondCopy(place)
 		}
-		if _, err := inside(place.Path, p.Root, ""); err == nil && !place.Git && !p.Git {
-			return fmt.Errorf("%s is inside the project %s", p.Root, other)
-		}
+	}
+	if err := overlaps(s.record, &p, key); err != nil {
+		return err
 	}
 	place, known := s.record.Projects[key]
 	if known {
@@ -96,7 +113,7 @@ func (s *session) mayBecome(p Project, key string) error {
 			return fmt.Errorf("finding the project: %w", err)
 		}
 		if inode(now) != place.Ino {
-			if fi, err := os.Stat(place.Path); err == nil && inode(fi) == place.Ino {
+			if stillThere(place, p, key, info) {
 				return secondCopy(place)
 			}
 		} else if p.RemoteURL == "" {
@@ -106,26 +123,26 @@ func (s *session) mayBecome(p Project, key string) error {
 	return sameRemote(p, key, info)
 }
 
+// stillThere reports whether the project is where it was recorded, although p is
+// another folder: the one that was recorded, or a copy that took its place.
+func stillThere(place home.Place, p Project, key string, info history.Info) bool {
+	fi, err := os.Stat(place.Path)
+	if err != nil || sameFolder(place.Path, p.Root) {
+		return false
+	}
+	if inode(fi) == place.Ino {
+		return true
+	}
+	other, err := at(place.Path)
+	return err == nil && other.RemoteURL != "" && sameRemote(other, key, info) == nil
+}
+
 // sameRemote returns an error if the folder p has another remote than the project.
 func sameRemote(p Project, key string, info history.Info) error {
-	want := key
-	if strings.HasPrefix(key, "local~") {
-		if info.RemoteURL == "" {
-			return nil // nothing to compare
-		}
-		var err error
-		if want, err = project.DeriveKey(info.RemoteURL); err != nil {
-			return fmt.Errorf("the project's remote: %w", err)
-		}
+	if info.RemoteURL == "" && strings.HasPrefix(key, "local~") {
+		return nil // nothing to compare
 	}
-	now := ""
-	if p.RemoteURL != "" {
-		var err error
-		if now, err = project.DeriveKey(p.RemoteURL); err != nil {
-			return fmt.Errorf("the remote of %s: %w", p.Root, err)
-		}
-	}
-	if now != want {
+	if !project.SameRemote(info.RemoteURL, p.RemoteURL) {
 		return fmt.Errorf("%s is not a copy of this project: its remote is %q", p.Root, p.RemoteURL)
 	}
 	return nil

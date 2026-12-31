@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/CyberSecAuto-Labs/aimd/internal/capture"
 	"github.com/CyberSecAuto-Labs/aimd/internal/hide"
 	"github.com/CyberSecAuto-Labs/aimd/internal/history"
+	"github.com/CyberSecAuto-Labs/aimd/internal/home"
 	"github.com/CyberSecAuto-Labs/aimd/internal/projfs"
 )
 
@@ -28,6 +31,9 @@ type RestoreReport struct {
 	// Restored was replaced or created. LeftAlone exists and differs from the last
 	// save, but was not asked for. Newer is in a restored folder and not in the version.
 	Restored, LeftAlone, Newer []string
+	// InGit was not restored, because the project's own git has it and would show it.
+	InGit   []string
+	Visible []string // tracked, but git shows it because of a rule in the project
 	// Unsaved was not replaced, because its present content cannot be saved.
 	Unsaved map[string]capture.Reason
 	// Late has edits that came in at the last moment: the save that holds them, or
@@ -46,6 +52,8 @@ type restoring struct {
 	info    history.Info // with paths that are tracked again
 	replace map[string]projfs.Content
 	create  []string
+	// answers are those about secrets that are missing, and will be back.
+	answers map[string]home.Answer
 }
 
 // Restore puts saved files back. Whatever it replaces is saved first, and a problem
@@ -59,7 +67,7 @@ func (e *Engine) Restore(p Project, req RestoreRequest) (RestoreReport, error) {
 	if !s.inStore {
 		return RestoreReport{}, fmt.Errorf("%s: %w", s.p.Root, ErrNotTracked)
 	}
-	w := &restoring{session: s, replace: map[string]projfs.Content{}}
+	w := &restoring{session: s, replace: map[string]projfs.Content{}, answers: map[string]home.Answer{}}
 	w.r.Unsaved, w.r.Late = map[string]capture.Reason{}, map[string]string{}
 	err = w.run(req)
 	return w.r, err
@@ -78,7 +86,16 @@ func (w *restoring) run(req RestoreRequest) error {
 		return err
 	}
 	if len(w.replace)+len(w.create) == 0 {
-		return nil
+		w.info = w.session.info
+		return w.finishRestore() // an earlier try may have been stopped before that
+	}
+	// What appears in place of a missing file is not what the user answered about.
+	if err := w.changeAnswers(func(known map[string]home.Answer) {
+		for p := range w.answers {
+			delete(known, p)
+		}
+	}); err != nil {
+		return err
 	}
 	if err := w.hideTargets(); err != nil {
 		return err
@@ -101,13 +118,39 @@ func (w *restoring) run(req RestoreRequest) error {
 		}
 	}
 	slices.Sort(w.r.Restored)
+	if err := w.changeAnswers(func(known map[string]home.Answer) {
+		for p, a := range w.answers {
+			if slices.Contains(w.r.Restored, p) {
+				known[p] = a
+			}
+		}
+	}); err != nil {
+		return err
+	}
+	return w.finishRestore()
+}
+
+// finishRestore does what can be done again at any time.
+func (w *restoring) finishRestore() error {
 	if err := w.searchable(); err != nil {
 		return err
 	}
 	out := Report{Commit: w.head}
-	err = w.publish(&out)
+	err := w.publish(&out)
 	w.r.Push, w.r.PushProblem = out.Push, out.PushProblem
 	return err
+}
+
+func (w *restoring) changeAnswers(change func(known map[string]home.Answer)) error {
+	if len(w.answers) == 0 {
+		return nil
+	}
+	known := maps.Clone(w.record.Answers[w.p.Key])
+	if known == nil {
+		known = map[string]home.Answer{}
+	}
+	change(known)
+	return w.remember(known)
 }
 
 // choose settles which version is restored.
@@ -133,14 +176,22 @@ func (w *restoring) choose(req RestoreRequest) (err error) {
 	}
 	w.source, w.info = files, w.session.info
 	for _, rel := range req.Paths {
-		w.trackAgain(rel, info)
+		if err := w.trackAgain(rel, info); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
 // trackAgain adds a path that was untracked since that version. Restored without
 // that, it would be visible to git.
-func (w *restoring) trackAgain(rel string, then history.Info) {
+func (w *restoring) trackAgain(rel string, then history.Info) error {
+	if i := slices.IndexFunc(w.info.Except, func(x string) bool { return under(rel, x) }); i >= 0 {
+		if x := w.info.Except[i]; x != rel {
+			return fmt.Errorf("%s is inside %s, which you untracked; restore that instead", rel, x)
+		}
+		w.info.Except = slices.Delete(slices.Clone(w.info.Except), i, i+1)
+	}
 	for _, t := range then.Tracked {
 		add := t
 		switch {
@@ -153,23 +204,32 @@ func (w *restoring) trackAgain(rel string, then history.Info) {
 		if covered(w.info, add.Path) {
 			continue
 		}
+		if err := w.refuseName(add.Path); err != nil {
+			return err
+		}
 		w.info.Tracked = slices.DeleteFunc(slices.Clone(w.info.Tracked), func(old history.Tracked) bool { return under(old.Path, add.Path) })
 		w.info.Tracked = append(w.info.Tracked, add)
 	}
+	return nil
 }
 
-// targets returns the files of the version that were asked for.
+// targets returns the files of the version that were asked for, without those that
+// the user untracked inside a tracked folder.
 func (w *restoring) targets(rels []string) ([]string, error) {
 	var targets []string
-	for p := range w.source {
-		if len(rels) == 0 && covered(w.info, p) && !slices.ContainsFunc(w.info.Except, func(x string) bool { return under(p, x) }) ||
-			slices.ContainsFunc(rels, func(rel string) bool { return rel == "" || under(p, rel) }) {
+	paths := slices.Sorted(maps.Keys(w.source))
+	for _, p := range paths {
+		asked := slices.ContainsFunc(rels, func(rel string) bool { return rel == "" || under(p, rel) })
+		switch {
+		case !asked && (len(rels) > 0 || !covered(w.info, p)):
+		case !excepted(w.info, p):
 			targets = append(targets, p)
+		case asked && exists(filepath.Join(w.p.Root, p)):
+			w.r.LeftAlone = append(w.r.LeftAlone, p)
 		}
 	}
-	slices.Sort(targets)
 	for _, rel := range rels {
-		if !slices.ContainsFunc(targets, func(p string) bool { return rel == "" || under(p, rel) }) {
+		if !slices.ContainsFunc(paths, func(p string) bool { return rel == "" || under(p, rel) }) {
 			return nil, fmt.Errorf("%s is not in version %s; `aimd log` lists the versions that have it", rel, short(w.r.Source))
 		}
 	}
@@ -182,12 +242,10 @@ func (w *restoring) plan(rels []string) error {
 	if err != nil {
 		return err
 	}
-	names := map[string]string{}
+	if err := clash(targets); err != nil {
+		return err
+	}
 	for _, p := range targets {
-		if other, ok := names[projfs.Fold(p)]; ok && projfs.FoldsNames {
-			return fmt.Errorf("%s and %s are one file on this system", other, p)
-		}
-		names[projfs.Fold(p)] = p
 		if err := w.fits(p); err != nil {
 			if len(rels) == 0 {
 				w.r.LeftAlone = append(w.r.LeftAlone, p)
@@ -204,6 +262,9 @@ func (w *restoring) plan(rels []string) error {
 			return err
 		}
 	}
+	if err := w.leaveToGit(); err != nil {
+		return err
+	}
 	if len(w.replace)+len(w.create) == 0 {
 		return nil
 	}
@@ -214,6 +275,53 @@ func (w *restoring) plan(rels []string) error {
 	if err := canSwap(w.dir, slices.Concat(slices.Collect(maps.Keys(w.replace)), w.create)); err != nil {
 		return fmt.Errorf("files here cannot be replaced safely: %w", err)
 	}
+	return nil
+}
+
+// clash returns an error if this system takes two of the names on the way to these
+// files for one: git on Linux can save notes/a beside notes/A/z.
+func clash(files []string) error {
+	if !projfs.FoldsNames {
+		return nil
+	}
+	type name struct {
+		path   string
+		folder bool
+	}
+	seen := map[string]name{}
+	for _, p := range files {
+		for i := 0; i <= len(p); i++ {
+			if i < len(p) && p[i] != '/' {
+				continue
+			}
+			now := name{path: p[:i], folder: i < len(p)}
+			if other, ok := seen[projfs.Fold(now.path)]; ok && other != now {
+				return fmt.Errorf("%s and %s are one name on this system", other.path, now.path)
+			}
+			seen[projfs.Fold(now.path)] = now
+		}
+	}
+	return nil
+}
+
+// leaveToGit takes out what the project's own git has: it would show the private
+// content as a change, and commit it.
+func (w *restoring) leaveToGit() error {
+	if !w.p.Git || len(w.replace)+len(w.create) == 0 {
+		return nil
+	}
+	known, err := hide.InProjectGit(w.p.Root, w.info.Tracked)
+	if err != nil {
+		return fmt.Errorf("looking into the project's git: %w", err)
+	}
+	for _, p := range slices.Concat(slices.Collect(maps.Keys(w.replace)), w.create) {
+		if slices.ContainsFunc(known, func(k string) bool { return onThisSystem(k) == onThisSystem(p) }) {
+			w.r.InGit = append(w.r.InGit, p)
+			delete(w.replace, p)
+			w.create = slices.DeleteFunc(w.create, func(c string) bool { return c == p })
+		}
+	}
+	slices.Sort(w.r.InGit)
 	return nil
 }
 
@@ -258,6 +366,9 @@ func (w *restoring) compare(p string, wanted bool) error {
 	case same:
 	case errors.Is(err, fs.ErrNotExist):
 		w.create = append(w.create, p)
+		if a, ok := w.record.Answers[w.p.Key][p]; ok {
+			w.answers[p] = a
+		}
 	case !wanted:
 		w.r.LeftAlone = append(w.r.LeftAlone, p)
 	case errors.Is(err, projfs.ErrTooBig):
@@ -312,28 +423,30 @@ func (w *restoring) hideTargets() error {
 	if err := w.hide(&all, w.info.Tracked, true); err != nil {
 		return err
 	}
-	if !w.p.Git {
-		return w.e.step("hidden")
-	}
-	visible, err := hide.Check(w.p.Root, slices.Concat(slices.Sorted(maps.Keys(w.replace)), w.create))
-	if err != nil {
-		return fmt.Errorf("checking what git sees: %w", err)
-	}
-	if len(visible) > 0 {
-		return &hide.VisibleError{Paths: visible}
+	w.r.Visible = all.Visible
+	if w.p.Git {
+		if err := w.wantHidden(slices.Concat(slices.Sorted(maps.Keys(w.replace)), w.create)...); err != nil {
+			return err
+		}
 	}
 	return w.e.step("hidden")
 }
 
-// hidden checks one file again right before it is put into the project.
-func (w *restoring) hidden(p string) error {
-	if !w.p.Git {
-		if isRoot(w.p.Root) {
-			return movedTo(w.p.Root, "the folder has become a git repository")
+// wantHidden returns an error if git would show one of these files. An ignore file
+// may only be in a folder that is hidden as a whole, since it can show what is beside it.
+func (w *restoring) wantHidden(files ...string) error {
+	probes := files
+	for _, p := range files {
+		if !isIgnoreFile(p) {
+			continue
 		}
-		return nil
+		for _, t := range w.info.Tracked {
+			if t.Dir && under(p, t.Path) {
+				probes = append(slices.Clone(probes), hide.Probes([]history.Tracked{t})...)
+			}
+		}
 	}
-	visible, err := hide.Check(w.p.Root, []string{p})
+	visible, err := hide.Check(w.p.Root, probes)
 	if err != nil {
 		return fmt.Errorf("checking what git sees: %w", err)
 	}
@@ -341,6 +454,32 @@ func (w *restoring) hidden(p string) error {
 		return &hide.VisibleError{Paths: visible}
 	}
 	return nil
+}
+
+// hidden checks one file again right before it is put into the project: rules may
+// have changed since, and repositories may have appeared around the file.
+func (w *restoring) hidden(p string) error {
+	for dir := path.Dir(p); dir != "."; dir = path.Dir(dir) {
+		if is, err := w.dir.IsCheckout(dir); err != nil || is {
+			return errors.Join(fmt.Errorf("%s is a git checkout of its own now", dir), err)
+		}
+	}
+	if !w.p.Git {
+		for dir := w.p.Root; dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+			if isRoot(dir) {
+				return movedTo(w.p.Root, "the folder is in a git repository now")
+			}
+		}
+		return nil
+	}
+	known, err := hide.InProjectGit(w.p.Root, []history.Tracked{{Path: p}})
+	if err != nil {
+		return fmt.Errorf("looking into the project's git: %w", err)
+	}
+	if len(known) > 0 {
+		return fmt.Errorf("%s was just added to the project's git", p)
+	}
+	return w.wantHidden(p)
 }
 
 // backUp saves the files that are going to be replaced, and only those: a missing
@@ -418,7 +557,7 @@ func (w *restoring) late(p string, out projfs.Outcome) error {
 	if out.Displaced == nil {
 		return nil
 	}
-	at, _, err := w.saveLate(p, *out.Displaced)
+	at, err := w.saveLate(p, *out.Displaced)
 	if at != "" {
 		w.r.Late[p] = string(at)
 	}
@@ -458,7 +597,7 @@ func (w *restoring) searchable() error {
 // look compares the project with the last save without saving or asking anything.
 func (s *session) look() (capture.Result, error) {
 	r, err := capture.Scan(capture.Input{
-		Dir: s.dir, Info: s.info, Last: s.files, Answers: s.record.Answers[s.p.Key],
+		Dir: s.dir, Info: s.info, Last: s.last, Answers: s.record.Answers[s.p.Key],
 		Write: func(b []byte) (history.BlobID, error) { return s.e.Store.BlobID(b), nil },
 	})
 	if err != nil {

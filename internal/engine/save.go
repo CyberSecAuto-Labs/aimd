@@ -71,7 +71,7 @@ func (s *session) save(info history.Info, verb string, partial bool) (Report, er
 	}
 
 	r.Result, err = capture.Scan(capture.Input{
-		Dir: s.dir, Info: info, Last: s.files, Answers: s.record.Answers[s.p.Key],
+		Dir: s.dir, Info: info, Last: s.last, Answers: s.record.Answers[s.p.Key],
 		Ask: s.e.Ask, Write: s.e.Store.WriteBlob, Step: s.e.Step,
 	})
 	if err != nil {
@@ -102,18 +102,20 @@ func (s *session) save(info history.Info, verb string, partial bool) (Report, er
 func (s *session) commit(info history.Info, files history.Tree, verb string) (made bool, err error) {
 	change := history.Change{Parent: s.head, Key: s.p.Key, Info: info, Files: files, Verb: verb, Machine: s.e.Machine}
 	at, made, err := s.e.Store.Commit(change)
-	if err == nil && !made && verb != backupVerb {
+	if err == nil && !made && verb != backupVerb && s.replaced {
 		// The same files as in a backup, but now they are the last save.
-		var newest bool
-		if _, newest, err = s.e.Store.LastSave(s.p.Key, backupVerb); err == nil && !newest {
-			change.Again = true
-			at, made, err = s.e.Store.Commit(change)
-		}
+		change.Again = true
+		at, made, err = s.e.Store.Commit(change)
 	}
 	if err != nil {
 		return false, fmt.Errorf("saving: %w", err)
 	}
 	s.head, s.info, s.files = at, info, files
+	if verb != backupVerb {
+		s.last, s.replaced = files, false
+	} else if made {
+		s.replaced = true
+	}
 	return made, s.e.step("committed")
 }
 
