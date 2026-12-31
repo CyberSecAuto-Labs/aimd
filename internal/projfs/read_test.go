@@ -186,3 +186,19 @@ func TestStillThere(t *testing.T) {
 		t.Error("Open of a missing folder succeeded")
 	}
 }
+
+func TestIsCheckout(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.write("repo/.git/HEAD", "", 0o644)
+	f.write("tree/.git", "gitdir: x", 0o644)
+	f.write("plain/a", "", 0o644)
+	for rel, want := range map[string]bool{"repo": true, "tree": true, "plain": false} {
+		if got, err := f.dir.IsCheckout(rel); err != nil || got != want {
+			t.Errorf("IsCheckout(%s) = %v, %v", rel, got, err)
+		}
+	}
+	if _, err := f.dir.IsCheckout("plain/a"); err == nil {
+		t.Error("IsCheckout of a file succeeded")
+	}
+}
