@@ -50,7 +50,7 @@ func (e *Engine) Status(p Project) (st Status, err error) {
 	if !s.inStore {
 		return st, fmt.Errorf("%s: %w", s.p.Root, ErrNotTracked)
 	}
-	r, err := s.look()
+	r, err := s.look(s.info)
 	if err != nil {
 		return st, err
 	}
@@ -128,6 +128,7 @@ func (s *session) unsaved() ([]projfs.Leftover, error) {
 type Known struct {
 	Project // Root is "" if this machine has no folder for it
 	Tracked []history.Tracked
+	Except  []string // untracked inside tracked folders
 	// Problem is why commands refuse to work on it, for example ErrMoved.
 	Problem error
 }
@@ -168,7 +169,7 @@ func (s *session) known(key string) (Known, error) {
 	case err != nil:
 		return k, fmt.Errorf("the private store: %w", err)
 	default:
-		k.Name, k.RemoteURL, k.Tracked = info.Name, info.RemoteURL, info.Tracked
+		k.Name, k.RemoteURL, k.Tracked, k.Except = info.Name, info.RemoteURL, info.Tracked, info.Except
 	}
 	place, here := s.record.Projects[key]
 	if !here {
@@ -211,6 +212,9 @@ func (e *Engine) Forget(p Project, fromStore bool) (Report, error) {
 	}
 	s.p = Project{Key: p.Key, Name: info.Name, Root: place.Path, Git: place.Git}
 	r := Report{Project: s.p, Commit: s.head}
+	if e.DryRun {
+		return r, nil
+	}
 	if here && isStill(place) {
 		if err := s.clearProject(&r); err != nil {
 			return r, err

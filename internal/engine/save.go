@@ -28,7 +28,10 @@ type Report struct {
 	// OnBranches lists tracked paths that switching to one of the named branches of
 	// the project would replace. Only Track sets it.
 	OnBranches map[string][]string
-	Warnings   []string
+	// StillHidden means that Untrack was given something inside a tracked folder, which
+	// git cannot show on its own.
+	StillHidden bool
+	Warnings    []string
 	// Kept lists what earlier restores replaced and aimd could not save.
 	Kept []projfs.Leftover
 }
@@ -50,6 +53,9 @@ func (e *Engine) Save(p Project, verb string) (Report, error) {
 // the save: what comes before can be thrown away, what comes after can be redone.
 // partial goes on if some tracked paths cannot be hidden from git.
 func (s *session) save(info history.Info, verb string, partial bool) (Report, error) {
+	if s.e.DryRun {
+		return s.preview(info)
+	}
 	kept, err := s.tidy()
 	r := Report{Project: s.p, Commit: s.head, Kept: kept}
 	if err != nil {
@@ -96,6 +102,20 @@ func (s *session) save(info history.Info, verb string, partial bool) (Report, er
 		return r, err
 	}
 	return r, s.finish(&r, info, both)
+}
+
+// preview is save without any effect. Without questions, what needs an answer is held.
+func (s *session) preview(info history.Info) (r Report, err error) {
+	r = Report{Project: s.p, Commit: s.head}
+	if r.Result, err = s.look(info); err != nil {
+		return r, err
+	}
+	if s.p.Git {
+		if r.InGit, err = hide.InProjectGit(s.p.Root, info.Tracked); err != nil {
+			return r, fmt.Errorf("looking into the project's git: %w", err)
+		}
+	}
+	return r, nil
 }
 
 // commit records files as the last save of the project.

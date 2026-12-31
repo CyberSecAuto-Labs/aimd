@@ -36,6 +36,9 @@ func (e *Engine) Relocate(key, newRoot string) (Report, error) {
 		return r, err
 	}
 	r.Commit = s.head
+	if e.DryRun {
+		return r, nil
+	}
 	// Hide before the first restore creates files there.
 	if err := s.hide(&r, s.info.Tracked, true); err != nil {
 		return r, err

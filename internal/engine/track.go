@@ -151,7 +151,9 @@ func (e *Engine) Untrack(given string) (Report, error) {
 	if inFolder {
 		info.Except = append(info.Except, rel)
 	}
-	return s.save(info, "untrack", true)
+	r, err := s.save(info, "untrack", true)
+	r.StillHidden = inFolder && s.p.Git
+	return r, err
 }
 
 // finishUntrack reports that a path is not tracked. An earlier try may have been
@@ -159,6 +161,9 @@ func (e *Engine) Untrack(given string) (Report, error) {
 // anything.
 func (s *session) finishUntrack(given string) (Report, error) {
 	r := Report{Project: s.p, Commit: s.head}
+	if s.e.DryRun {
+		return r, fmt.Errorf("%s: %w", given, ErrNotTracked)
+	}
 	if err := s.hide(&r, s.info.Tracked, true); err != nil {
 		return r, err
 	}
