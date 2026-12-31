@@ -3,6 +3,7 @@ package engine_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -215,12 +216,6 @@ func TestMovedOrReplacedProject(t *testing.T) {
 		_, err = e.Save(p, "save")
 		return err //nolint:wrapcheck // compared below
 	}
-	rename := func(t *testing.T, from, to string) {
-		t.Helper()
-		if err := os.Rename(from, to); err != nil {
-			t.Fatal(err)
-		}
-	}
 	t.Run("moved", func(t *testing.T) {
 		w := tracked(t)
 		rename(t, w.Git.Root, w.Git.Root+"2")
@@ -324,10 +319,14 @@ func TestUntrackOrder(t *testing.T) {
 			return err
 		},
 		Between: func(w *testkit.World) { w.Save(w.Plain) },
-		Stopped: func(t *testing.T, w *testkit.World, _ string) {
+		Stopped: func(t *testing.T, w *testkit.World, step string) {
 			saved, _ := trackedPaths(t, w, w.Git)
-			if visible := slices.Contains(testkit.WouldAdd(t, w.Git.Root), "notes/a"); visible && slices.Contains(saved, "notes") {
+			visible, still := slices.Contains(testkit.WouldAdd(t, w.Git.Root), "notes/a"), slices.Contains(saved, "notes")
+			if visible && still {
 				t.Error("visible to git while still tracked")
+			}
+			if step == "committed" && (visible || still) {
+				t.Errorf("right after the commit: visible = %v, tracked = %v", visible, still)
 			}
 		},
 		Check: func(t *testing.T, w *testkit.World, _ string) {
@@ -430,33 +429,55 @@ func TestRealAddNeverStagesPrivateFiles(t *testing.T) {
 	t.Parallel()
 	w := testkit.NewWorld(t)
 	w.Git.Write("src/main.go", "x")
-	w.Git.Write("AGENTS.md", "1")
-	w.Git.Write("notes/a", "1")
-	w.Track(w.Git, "AGENTS.md", "notes")
+	w.Git.Write("last/keep", "1")
+	w.Track(w.Git, "last")
 
 	ctx, stop := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	adds := 0
 	go func() {
 		defer close(done)
 		for ctx.Err() == nil {
 			// Not CommandContext: a killed git would leave its index lock behind.
-			_ = exec.Command("git", "-C", w.Git.Root, "add", "-A").Run()
+			if out, err := exec.Command("git", "-C", w.Git.Root, "add", "-A").CombinedOutput(); err != nil {
+				t.Errorf("git add: %v\n%s", err, out)
+			}
+			adds++
 		}
 	}()
 	for i := range 6 {
-		w.Git.Write("notes/a", strings.Repeat("x", i+2))
-		w.Git.Write("more/b", "1")
-		// Hidden before it exists, as restore will do.
-		w.Save(w.Git)
-		if err := untrack("notes/a")(w, w.Engine()); err != nil {
+		// Git does not see an empty folder, so everything in it appears after the
+		// folder was hidden.
+		dir := fmt.Sprintf("private%d", i)
+		if err := os.Mkdir(filepath.Join(w.Git.Root, dir), 0o755); err != nil {
 			t.Error(err)
 		}
-		w.Track(w.Git, "notes/a")
+		w.Track(w.Git, dir)
+		w.Git.Write(dir+"/a", "1")
+		w.Save(w.Git)
+		if err := untrack(dir+"/a")(w, w.Engine()); err != nil {
+			t.Error(err)
+		}
+		w.Track(w.Git, dir+"/a")
+	}
+	// Without anything tracked, the search file goes, and it names the folders.
+	for i := range 6 {
+		dir := fmt.Sprintf("private%d", i)
+		w.Git.Remove(dir)
+		if err := untrack(dir)(w, w.Engine()); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := untrack("last")(w, w.Engine()); err != nil {
+		t.Error(err)
 	}
 	stop()
 	<-done
+	if adds < 10 {
+		t.Errorf("git add ran only %d times", adds)
+	}
 	for _, f := range strings.Split(testkit.Git(t, w.Git.Root, "ls-files", "-z"), "\x00") {
-		if strings.HasPrefix(f, "notes") || f == "AGENTS.md" || f == ".ignore" {
+		if strings.HasPrefix(f, "private") || f == ".ignore" {
 			t.Errorf("staged: %s", f)
 		}
 	}
