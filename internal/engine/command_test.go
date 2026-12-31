@@ -154,4 +154,7 @@ func TestRestoreSaysWhenItWasSaved(t *testing.T) {
 	if d := time.Since(r.When); d < 0 || d > time.Hour {
 		t.Errorf("When = %v", r.When)
 	}
+	if r.Backup != "" {
+		t.Errorf("Backup = %s, but nothing was replaced", r.Backup)
+	}
 }

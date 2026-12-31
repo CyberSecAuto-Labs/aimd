@@ -29,7 +29,7 @@ type RestoreRequest struct {
 type RestoreReport struct {
 	Source history.CommitID // the version that was restored
 	When   time.Time        // when that was saved
-	Backup history.CommitID // the save that holds what was replaced
+	Backup history.CommitID // the save that holds what was replaced, "" if nothing was
 	// Restored was replaced or created. LeftAlone exists and differs from the last
 	// save, but was not asked for. Newer is in a restored folder and not in the version.
 	Restored, LeftAlone, Newer []string
@@ -518,7 +518,9 @@ func (w *restoring) backUp() error {
 	if _, err := w.commit(w.info, files, backupVerb); err != nil {
 		return err
 	}
-	w.r.Backup = w.head
+	if len(w.replace) > 0 {
+		w.r.Backup = w.head
+	}
 	return nil
 }
 
