@@ -330,12 +330,23 @@ func Diff(a, b map[string]string) []string {
 func (w *World) Contents(f *Folder, rel string) []string {
 	w.T.Helper()
 	path := "projects/" + f.Key + "/files/" + rel
-	var found []string
-	for _, id := range strings.Fields(Git(w.T, w.StoreDir(), "rev-list", "main")) {
-		if entry := Git(w.T, w.StoreDir(), "ls-tree", "-z", id, "--", path); entry != "" {
-			found = append(found, Git(w.T, w.StoreDir(), "cat-file", "blob", strings.Fields(entry)[2]))
+	var ids []string
+	for _, line := range strings.Split(Git(w.T, w.StoreDir(), "log", "--first-parent", "--format=", "--raw", "--no-abbrev", "--no-renames", "-z", "main", "--", path), "\x00") {
+		if fields := strings.Fields(line); strings.HasPrefix(line, ":") && len(fields) == 5 && fields[4] != "D" {
+			ids = append(ids, fields[3])
 		}
 	}
+	slices.Sort(ids)
+	found := Blobs(w.T, w.StoreDir(), slices.Compact(ids))
 	slices.Sort(found)
-	return slices.Compact(found)
+	return found
+}
+
+// Reopen returns the world that another process made in base, with these keys.
+func Reopen(t testing.TB, base, gitKey, plainKey string) *World {
+	t.Helper()
+	return &World{T: t, Home: filepath.Join(base, "aimd"), Remote: filepath.Join(base, "remote.git"), Now: time.Now(),
+		Git:   &Folder{T: t, Root: filepath.Join(base, "app"), Key: gitKey},
+		Plain: &Folder{T: t, Root: filepath.Join(base, "plain"), Key: plainKey},
+	}
 }

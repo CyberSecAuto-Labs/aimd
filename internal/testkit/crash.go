@@ -32,17 +32,14 @@ type Crash struct {
 	Check func(t *testing.T, w *World, step string)
 }
 
-// stopAt runs Op until its n-th step, which must have the given name.
-func (c Crash) stopAt(t *testing.T, w *World, n int, name string) {
-	t.Helper()
-	e := w.Engine()
-	e.Step = func(now string) error {
+// StopAt runs op until e's n-th step, counted from 0, and returns that step's name.
+// If op ends before that, the name is empty and err is what op returned.
+func StopAt(e *engine.Engine, n int, op func() error) (step string, err error) {
+	e.Step = func(name string) error {
 		if n--; n >= 0 {
 			return nil
 		}
-		if now != name {
-			t.Errorf("stopped at %q instead of %q", now, name)
-		}
+		step = name
 		panic(crashed{})
 	}
 	defer func() {
@@ -50,8 +47,7 @@ func (c Crash) stopAt(t *testing.T, w *World, n int, name string) {
 			panic(r)
 		}
 	}()
-	err := c.Op(w, e)
-	t.Fatalf("the step was never reached; the operation returned %v", err)
+	return "", op()
 }
 
 // AtEveryStep runs Op once to learn its steps. Then, for each step, it starts from a
@@ -132,7 +128,10 @@ func shareOut(t *testing.T, n, steps int) {
 func (c Crash) atStep(t *testing.T, i int, name string) {
 	t.Helper()
 	w := c.Setup(t)
-	c.stopAt(t, w, i, name)
+	e := w.Engine()
+	if step, err := StopAt(e, i, func() error { return c.Op(w, e) }); step != name {
+		t.Fatalf("stopped at %q instead of %q; the operation returned %v", step, name, err)
+	}
 	if c.Stopped != nil {
 		c.Stopped(t, w, name)
 	}

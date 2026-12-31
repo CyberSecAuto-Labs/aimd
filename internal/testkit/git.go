@@ -3,6 +3,7 @@
 package testkit
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -86,14 +87,36 @@ func BranchFiles(t testing.TB, repo, key string) map[string]string {
 // FilesAt is BranchFiles for any commit.
 func FilesAt(t testing.TB, repo, commit, key string) map[string]string {
 	t.Helper()
-	files := map[string]string{}
 	prefix := "projects/" + key + "/files/"
+	var paths, ids []string
 	for _, line := range strings.Split(Git(t, repo, "ls-tree", "-r", "-z", commit), "\x00") {
 		meta, path, ok := strings.Cut(line, "\t")
-		if !ok || !strings.HasPrefix(path, prefix) {
-			continue
+		if ok && strings.HasPrefix(path, prefix) {
+			paths, ids = append(paths, strings.TrimPrefix(path, prefix)), append(ids, strings.Fields(meta)[2])
 		}
-		files[strings.TrimPrefix(path, prefix)] = Git(t, repo, "cat-file", "blob", strings.Fields(meta)[2])
+	}
+	files := map[string]string{}
+	for i, content := range Blobs(t, repo, ids) {
+		files[paths[i]] = content
 	}
 	return files
+}
+
+// Blobs returns the contents of blobs, in one go.
+func Blobs(t testing.TB, repo string, ids []string) []string {
+	t.Helper()
+	if len(ids) == 0 {
+		return nil
+	}
+	out := GitIn(t, repo, []byte(strings.Join(ids, "\n")+"\n"), "cat-file", "--batch")
+	var contents []string
+	for _, id := range ids {
+		head, rest, _ := strings.Cut(out, "\n")
+		var size int
+		if _, err := fmt.Sscanf(head, id+" blob %d", &size); err != nil || len(rest) <= size {
+			t.Fatalf("git says %q about blob %s", head, id)
+		}
+		contents, out = append(contents, rest[:size]), rest[size+1:]
+	}
+	return contents
 }
