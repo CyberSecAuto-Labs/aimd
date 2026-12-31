@@ -1,0 +1,17 @@
+A restore does not save what it replaces.
+
+Caught by: internal/engine TestRestoreLatestIsPinned
+
+diff --git a/internal/engine/restore.go b/internal/engine/restore.go
+index bbdacbc..223bed3 100644
+--- a/internal/engine/restore.go
++++ b/internal/engine/restore.go
+@@ -362,7 +362,7 @@ func (w *restoring) backUp() error {
+ 		if err != nil {
+ 			return fmt.Errorf("saving %s: %w", p, err)
+ 		}
+-		files[p] = history.File{Blob: id, Exec: c.Exec}
++		_ = id
+ 	}
+ 	if err := w.e.step("commit"); err != nil {
+ 		return err

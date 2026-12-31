@@ -1,0 +1,16 @@
+A tracked folder that is missing or empty counts as deleted files.
+
+Caught by: internal/capture TestMissingAndEmptyTrackedFolderAsk
+
+diff --git a/internal/capture/deletion.go b/internal/capture/deletion.go
+index f747d6a..f006586 100644
+--- a/internal/capture/deletion.go
++++ b/internal/capture/deletion.go
+@@ -112,7 +112,6 @@ func (s *scan) deletions(gone []string, fresh map[history.File]int, l listing) (
+ 		}
+ 		for _, p := range gone {
+ 			if under(p, t.Path) {
+-				empty = true
+ 				question[p] = true
+ 			}
+ 		}

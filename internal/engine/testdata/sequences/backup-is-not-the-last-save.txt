@@ -1,0 +1,8 @@
+# A restore replaces an edit. The edit is put back and saved, although the store has
+# the same files already. From then on it is the last save.
+edit app notes/a 0
+restore app notes/a 0
+restore-version app notes/a 1
+save app - 0
+delete app notes/a 0
+missing app - 0

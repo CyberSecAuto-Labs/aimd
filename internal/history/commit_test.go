@@ -230,3 +230,21 @@ func TestCommitOnlyOnTheExpectedSave(t *testing.T) {
 		t.Error("the branch moved")
 	}
 }
+
+// The readable copies say nothing about what is saved: they may be old, or edited.
+func TestCommitIgnoresTheReadableCopies(t *testing.T) {
+	t.Parallel()
+	s := newStore(t, testkit.NewRemote(t))
+	save(t, s, key, map[string]string{"a": "1"})
+	if err := s.RefreshCopies(); err != nil {
+		t.Fatal(err)
+	}
+	c := change(t, s, key, map[string]string{"a": "2"})
+	if err := os.WriteFile(filepath.Join(s.Dir(), "projects", key, "files/a"), []byte("2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, made, err := s.Commit(c); err != nil || !made {
+		t.Errorf("Commit: made = %v, %v", made, err)
+	}
+	wantFiles(t, s.Dir(), key, map[string]string{"a": "2"})
+}

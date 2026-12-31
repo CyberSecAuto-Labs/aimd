@@ -53,6 +53,7 @@ type project struct {
 	known   map[string]home.Answer
 	blobs   map[history.BlobID]string
 	step    func(string) error
+	onRead  func() // runs whenever a file is read
 	written []string
 }
 
@@ -114,6 +115,12 @@ func (p *project) scan(ask capture.Asker) capture.Result {
 		p.t.Fatal(err)
 	}
 	defer func() { _ = d.Close() }()
+	d.Step = func(name string) error {
+		if name == "read" && p.onRead != nil {
+			p.onRead()
+		}
+		return nil
+	}
 	r, err := capture.Scan(capture.Input{
 		Dir: d, Info: p.info, Last: p.last, Answers: p.known, Ask: ask, Step: p.step,
 		Write: func(b []byte) (history.BlobID, error) {
