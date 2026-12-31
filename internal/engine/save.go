@@ -1,0 +1,180 @@
+package engine
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/CyberSecAuto-Labs/aimd/internal/capture"
+	"github.com/CyberSecAuto-Labs/aimd/internal/hide"
+	"github.com/CyberSecAuto-Labs/aimd/internal/history"
+	"github.com/CyberSecAuto-Labs/aimd/internal/home"
+)
+
+// Report is what a command did.
+type Report struct {
+	Project Project
+	Result  capture.Result
+	Commit  history.CommitID // the last save, new or not
+	Made    bool             // this command made it
+	Push    history.PushState
+	// PushProblem explains a push that did not work.
+	PushProblem string
+	Visible     []string // tracked, but git shows it because of a rule in the project
+	InGit       []string // already in the project's git, so it cannot be hidden
+	// OnBranches lists tracked paths that switching to one of the named branches of
+	// the project would replace. Only Track sets it.
+	OnBranches map[string][]string
+	Warnings   []string
+}
+
+// Save saves the tracked files of a project. verb is recorded with the save.
+func (e *Engine) Save(p Project, verb string) (Report, error) {
+	s, err := e.begin(p.Root)
+	if err != nil {
+		return Report{Project: p}, err
+	}
+	defer s.end()
+	if !s.saved {
+		return Report{Project: s.p}, fmt.Errorf("%s: %w; use `aimd track` first", s.p.Root, ErrNotTracked)
+	}
+	return s.save(s.info, verb, true)
+}
+
+// save makes info the description of the project and saves its files. The commit is
+// the save: what comes before can be thrown away, what comes after can be redone.
+// partial goes on if some tracked paths cannot be hidden from git.
+func (s *session) save(info history.Info, verb string, partial bool) (Report, error) {
+	r := Report{Project: s.p, Commit: s.head}
+
+	// Hide first. What is no longer tracked stays hidden until that is saved.
+	both := info.Tracked
+	for _, t := range s.info.Tracked {
+		if !slices.Contains(both, t) {
+			both = append(slices.Clone(both), t)
+		}
+	}
+	if err := s.hide(&r, both, partial); err != nil {
+		return r, err
+	}
+	if err := s.e.step("hidden"); err != nil {
+		return r, err
+	}
+
+	var err error
+	r.Result, err = capture.Scan(capture.Input{
+		Dir: s.dir, Info: info, Last: s.files, Answers: s.record.Answers[s.p.Key],
+		Ask: s.e.Ask, Write: s.e.Store.WriteBlob, Step: s.e.Step,
+	})
+	if err != nil {
+		return r, fmt.Errorf("reading the tracked files: %w", err)
+	}
+	if err := s.dir.StillThere(); err != nil {
+		return r, fmt.Errorf("the project changed meanwhile: %w", err)
+	}
+	if err := s.e.step("record"); err != nil {
+		return r, err
+	}
+	// Answers must not be lost if the commit is the last thing that happens.
+	if err := s.remember(r.Result.Answers); err != nil {
+		return r, err
+	}
+	if err := s.e.step("commit"); err != nil {
+		return r, err
+	}
+	at, made, err := s.e.Store.Commit(history.Change{Key: s.p.Key, Info: info, Files: r.Result.Files, Verb: verb, Machine: s.e.Machine})
+	if err != nil {
+		return r, fmt.Errorf("saving: %w", err)
+	}
+	r.Commit, r.Made = at, made
+	if err := s.e.step("committed"); err != nil {
+		return r, err
+	}
+	return r, s.finish(&r, info, both)
+}
+
+// finish does what can be done again at any time after a save.
+func (s *session) finish(r *Report, info history.Info, hidden []history.Tracked) error {
+	if len(hidden) > len(info.Tracked) {
+		if err := s.hide(r, info.Tracked, true); err != nil {
+			return err
+		}
+	}
+	warnings, err := hide.Searchable(s.dir, searchRules(info, r.Result))
+	if err != nil {
+		return fmt.Errorf("saved, but keeping the files searchable failed: %w", err)
+	}
+	r.Warnings = append(r.Warnings, warnings...)
+	if s.p.Git {
+		if r.InGit, err = hide.InProjectGit(s.p.Root, info.Tracked); err != nil {
+			return fmt.Errorf("saved, but looking into the project's git failed: %w", err)
+		}
+	}
+	if err := s.e.step("copies"); err != nil {
+		return err
+	}
+	if err := s.e.Store.RefreshCopies(); err != nil {
+		return fmt.Errorf("saved, but: %w", err)
+	}
+	if err := s.e.step("push"); err != nil {
+		return err
+	}
+	if r.Push, err = s.e.Store.Push(); err != nil {
+		return fmt.Errorf("saved, but not pushed: %w", err)
+	}
+	r.PushProblem = s.e.Store.PushProblem()
+	return s.e.step("done")
+}
+
+// hide hides paths from git and notes those that stay visible, if that is allowed.
+func (s *session) hide(r *Report, tracked []history.Tracked, partial bool) error {
+	err := hide.FromGit(s.dir, hide.Rules{Tracked: tracked, Partial: partial})
+	var visible *hide.VisibleError
+	if partial && errors.As(err, &visible) {
+		r.Visible = visible.Paths
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("hiding files from git: %w", err)
+	}
+	return nil
+}
+
+// searchRules lets search find what is saved, and nothing that was held back.
+func searchRules(info history.Info, result capture.Result) hide.Rules {
+	rules := hide.Rules{Tracked: info.Tracked, Closed: slices.Clone(info.Except)}
+	for _, found := range []map[string]capture.Reason{result.Held, result.Skipped} {
+		for p, why := range found {
+			if why != capture.Deleted {
+				rules.Closed = append(rules.Closed, p)
+			}
+			rules.Dotted = rules.Dotted || hasDot(p)
+		}
+	}
+	for p := range result.Files {
+		rules.Dotted = rules.Dotted || hasDot(p)
+	}
+	return rules
+}
+
+func hasDot(p string) bool { return strings.HasPrefix(p, ".") || strings.Contains(p, "/.") }
+
+// remember writes down where the project is and the answers about its secrets.
+func (s *session) remember(answers map[string]home.Answer) error {
+	dev, ino := s.dir.ID()
+	place := home.Place{Path: s.p.Root, Dev: dev, Ino: ino, Git: s.p.Git}
+	if s.record.Projects[s.p.Key] == place && maps.Equal(s.record.Answers[s.p.Key], answers) {
+		return nil
+	}
+	s.record.Projects[s.p.Key] = place
+	delete(s.record.Answers, s.p.Key)
+	if len(answers) > 0 {
+		s.record.Answers[s.p.Key] = answers
+	}
+	if err := s.record.Save(s.e.Home); err != nil {
+		return fmt.Errorf("remembering your answers: %w", err)
+	}
+	return nil
+}

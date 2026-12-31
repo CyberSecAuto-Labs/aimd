@@ -1,0 +1,159 @@
+package engine
+
+import (
+	"errors"
+	"fmt"
+	"path"
+	"slices"
+	"strings"
+
+	"github.com/CyberSecAuto-Labs/aimd/internal/hide"
+	"github.com/CyberSecAuto-Labs/aimd/internal/history"
+	"github.com/CyberSecAuto-Labs/aimd/internal/projfs"
+)
+
+// Track starts saving files and folders of one project, and saves them.
+func (e *Engine) Track(paths []string) (Report, error) {
+	if len(paths) == 0 {
+		return Report{}, errors.New("no path given")
+	}
+	var root string
+	var rels []string
+	for _, given := range paths {
+		p, rel, err := e.ProjectFor(given)
+		if err != nil {
+			return Report{Project: p}, err
+		}
+		if root != "" && p.Root != root {
+			return Report{Project: p}, fmt.Errorf("%s is in another project than %s; track them one after the other", given, paths[0])
+		}
+		root, rels = p.Root, append(rels, rel)
+	}
+	s, err := e.begin(root)
+	if err != nil {
+		return Report{}, err
+	}
+	defer s.end()
+
+	info := s.info
+	for _, rel := range rels {
+		if info, err = s.add(info, rel); err != nil {
+			return Report{Project: s.p}, err
+		}
+	}
+	r, err := s.save(info, "track", false)
+	if err == nil && s.p.Git {
+		if r.OnBranches, err = hide.OnOtherBranches(s.p.Root, info.Tracked); err != nil {
+			err = fmt.Errorf("saved, but looking at the project's other branches failed: %w", err)
+		}
+	}
+	return r, err
+}
+
+// add returns info with rel tracked as well.
+func (s *session) add(info history.Info, rel string) (history.Info, error) {
+	if rel == "" {
+		return info, errors.New("a whole project cannot be tracked; name the files or folders in it")
+	}
+	if err := errors.Join(history.CheckPath(rel), hide.CheckName(rel)); err != nil {
+		return info, fmt.Errorf("%q cannot be tracked: %w", rel, err)
+	}
+	// On macOS the name given may differ from the one on disk.
+	rel, err := s.dir.Spelling(rel)
+	if err != nil {
+		return info, fmt.Errorf("tracking: %w", err)
+	}
+	found, _, err := s.dir.List(rel, func(projfs.Entry) bool { return false })
+	if err != nil || len(found) == 0 {
+		return info, fmt.Errorf("%s cannot be tracked: %w", rel, errors.Join(err, errUnreadable(found)))
+	}
+	kind := found[0].Kind
+	if kind != projfs.File && kind != projfs.Folder {
+		return info, fmt.Errorf("%s cannot be tracked: it is a %s", rel, kind)
+	}
+
+	if i := slices.IndexFunc(info.Except, func(x string) bool { return under(rel, x) }); i >= 0 {
+		if info.Except[i] != rel {
+			return info, fmt.Errorf("%s is inside %s, which you untracked; track that again instead", rel, info.Except[i])
+		}
+		info.Except = slices.Delete(slices.Clone(info.Except), i, i+1)
+		return info, nil
+	}
+	if covered(info, rel) {
+		return info, nil
+	}
+	if err := s.refuseName(rel); err != nil {
+		return info, err
+	}
+	info.Tracked = slices.DeleteFunc(slices.Clone(info.Tracked), func(t history.Tracked) bool { return under(t.Path, rel) })
+	info.Tracked = append(info.Tracked, history.Tracked{Path: rel, Dir: kind == projfs.Folder})
+	return info, nil
+}
+
+func errUnreadable(found []projfs.Entry) error {
+	if len(found) == 0 {
+		return errors.New("it cannot be read")
+	}
+	return nil
+}
+
+func (s *session) refuseName(rel string) error {
+	name := rel
+	if projfs.FoldsNames {
+		name = projfs.Fold(rel)
+	}
+	first, _, _ := strings.Cut(name, "/")
+	switch {
+	case name == projfs.SearchFileName, name == ".rgignore", first == projfs.PlainStaging:
+		return fmt.Errorf("%s cannot be tracked: aimd uses it itself", rel)
+	case s.p.Git && path.Base(name) == ".gitignore":
+		return fmt.Errorf("%s cannot be tracked: restoring an old version could make private files visible to git", rel)
+	}
+	return nil
+}
+
+// Untrack stops saving a path, or everything tracked below it. The files stay where
+// they are, and their saved versions stay in the history. A path inside a tracked
+// folder stays hidden from git, since git cannot show a part of a hidden folder.
+func (e *Engine) Untrack(given string) (Report, error) {
+	p, rel, err := e.ProjectFor(given)
+	if err != nil {
+		return Report{Project: p}, err
+	}
+	s, err := e.begin(p.Root)
+	if err != nil {
+		return Report{Project: p}, err
+	}
+	defer s.end()
+	if !s.saved {
+		return Report{Project: s.p}, fmt.Errorf("%s: %w", given, ErrNotTracked)
+	}
+	if spelled, err := s.dir.Spelling(rel); err == nil {
+		rel = spelled
+	}
+
+	info := s.info
+	info.Tracked = slices.DeleteFunc(slices.Clone(info.Tracked), func(t history.Tracked) bool { return rel == "" || under(t.Path, rel) })
+	inFolder := len(info.Tracked) == len(s.info.Tracked) && covered(info, rel) &&
+		!slices.ContainsFunc(info.Except, func(x string) bool { return under(rel, x) })
+	info.Except = slices.DeleteFunc(slices.Clone(info.Except), func(x string) bool {
+		return !covered(info, x) || (inFolder && under(x, rel))
+	})
+	if inFolder {
+		info.Except = append(info.Except, rel)
+	}
+	// Also when it is not tracked: an earlier try may have been stopped half-way.
+	r, err := s.save(info, "untrack", true)
+	if err == nil && !inFolder && len(info.Tracked) == len(s.info.Tracked) {
+		err = fmt.Errorf("%s: %w", given, ErrNotTracked)
+	}
+	return r, err
+}
+
+// covered reports whether rel is tracked or inside a tracked folder.
+func covered(info history.Info, rel string) bool {
+	return slices.ContainsFunc(info.Tracked, func(t history.Tracked) bool { return under(rel, t.Path) })
+}
+
+// under reports whether p is dir or inside it.
+func under(p, dir string) bool { return p == dir || strings.HasPrefix(p, dir+"/") }
