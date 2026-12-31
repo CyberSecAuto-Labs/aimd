@@ -8,6 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/CyberSecAuto-Labs/aimd/internal/home"
 	"github.com/CyberSecAuto-Labs/aimd/internal/output"
 )
 
@@ -32,19 +33,17 @@ symlinks to make them available in the project directory.`,
 		if err := output.SetMode(colorMode); err != nil {
 			return fmt.Errorf("configuring output: %w", err)
 		}
-		if machine == "" {
-			h, err := os.Hostname()
-			if err != nil {
-				return fmt.Errorf("--machine not set and hostname detection failed: %w", err)
-			}
-			machine = h
+		name, err := home.Machine(machine)
+		if err != nil {
+			return fmt.Errorf("finding this machine's name: %w", err)
 		}
+		machine = name
 		if storePath == "" {
-			home, err := os.UserHomeDir()
+			dir, err := home.Dir()
 			if err != nil {
-				return fmt.Errorf("--store not set and home directory detection failed: %w", err)
+				return fmt.Errorf("--store not set: %w", err)
 			}
-			storePath = filepath.Join(home, ".aimd", "store")
+			storePath = filepath.Join(dir, "store")
 		}
 		return nil
 	},
@@ -77,7 +76,7 @@ func init() {
 	)
 
 	rootCmd.PersistentFlags().StringVar(&storePath, "store", "", "Path to the aimd store (default: ~/.aimd/store)")
-	rootCmd.PersistentFlags().StringVar(&machine, "machine", "", "Machine name override (default: system hostname)")
+	rootCmd.PersistentFlags().StringVar(&machine, "machine", "", "Machine name override (default: the name saved by init)")
 	rootCmd.PersistentFlags().BoolVar(&dryRun, "dry-run", false, "Show what would happen without making changes")
 	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "Enable verbose output")
 	rootCmd.PersistentFlags().StringVar(&colorMode, "color", "auto", "Colorize output: auto, always, or never")
