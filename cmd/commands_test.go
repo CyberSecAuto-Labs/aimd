@@ -313,6 +313,9 @@ func TestRelocate(t *testing.T) {
 
 func TestRelocateByName(t *testing.T) {
 	u := newUser(t)
+	if _, err := u.run("relocate"); err == nil || !strings.Contains(err.Error(), "aimd track <path>") {
+		t.Errorf("relocate with an empty store = %v", err)
+	}
 	u.Plain.Write("todo/x", "1")
 	u.Track(u.Plain, "todo")
 	moved := u.Plain.Root + "-moved"

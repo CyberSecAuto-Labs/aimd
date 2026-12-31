@@ -135,6 +135,9 @@ func (a *app) relocate(e *engine.Engine, args []string) error {
 	if err != nil {
 		return err //nolint:wrapcheck // says what to do
 	}
+	if len(known) == 0 {
+		return errors.New("your private store has no projects yet; run `aimd track <path>` to start")
+	}
 	var k engine.Known
 	if len(args) > 0 {
 		if k, err = pick(known, args[0]); err != nil {
