@@ -3,16 +3,22 @@
 package history
 
 import (
+	"bufio"
 	"crypto/sha1" //nolint:gosec // git's own object format, not a security measure
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+
+	"github.com/CyberSecAuto-Labs/aimd/internal/redact"
 )
 
 // Errors that callers explain or act on.
@@ -23,6 +29,8 @@ var (
 	ErrUnfinishedGit = errors.New("the store has an unfinished git operation; finish or abort it there first")
 	ErrNotOnMain     = errors.New("the store is not on its main branch")
 	ErrNothingSaved  = errors.New("nothing is saved for this project")
+
+	errNoInfo = errors.New("it has files but no " + infoName)
 )
 
 const (
@@ -127,38 +135,31 @@ func Init(dir, address string) (_ *Store, err error) {
 }
 
 func (s *Store) create() error {
-	// The remote decides the object format, and an unreachable one must not be
-	// mistaken for an empty one.
-	out, err := command{dir: s.dir, args: []string{"ls-remote", "--heads", "--", s.address}, limit: networkTimeout}.run()
+	// Asked first, because an unreachable remote must not be mistaken for an empty one.
+	out, err := command{dir: s.dir, args: []string{"ls-remote", "--heads", "--", s.address}, fresh: true, limit: networkTimeout}.run()
 	if err != nil {
 		return fmt.Errorf("reaching your private repository: %w", err)
 	}
-	objects, hasMain := "sha1", false
-	for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		id, ref, _ := strings.Cut(l, "\t")
-		if len(id) == sha256.Size*2 {
-			objects = "sha256"
-		}
-		hasMain = hasMain || ref == mainRef
-	}
+	hasMain := strings.Contains(string(out), "\t"+mainRef+"\n")
 	if len(out) > 0 && !hasMain {
 		return errors.New("your private repository has branches but no main branch; use a new, empty one")
 	}
 
-	if _, err := s.git("init", "-q", "-b", "main", "--template=", "--object-format="+objects); err != nil {
-		return err
-	}
-	attributes := filepath.Join(s.dir, ".git", "info", "attributes")
-	if err := os.MkdirAll(filepath.Dir(attributes), 0o700); err != nil {
-		return fmt.Errorf("creating the store: %w", err)
-	}
-	if err := os.WriteFile(attributes, []byte(rawBytes), 0o600); err != nil {
-		return fmt.Errorf("creating the store: %w", err)
+	// A clone also takes over the remote's object format, which an empty remote
+	// does not show otherwise.
+	clone := []string{"clone", "-q", "--no-checkout", "--no-tags", "--origin=origin", "--template=", "--", s.address, s.dir}
+	if _, err := (command{dir: s.dir, args: clone, fresh: true, limit: networkTimeout}).run(); err != nil {
+		return fmt.Errorf("copying your private repository: %w", err)
 	}
 	if _, err := s.git("config", "remote.origin.url", s.address); err != nil {
 		return err
 	}
-	s.sha256 = objects == "sha256"
+	if _, err := s.git("symbolic-ref", "HEAD", mainRef); err != nil {
+		return err
+	}
+	if err := s.readFormat(); err != nil {
+		return err
+	}
 	if !hasMain {
 		return nil
 	}
@@ -172,10 +173,23 @@ func (s *Store) create() error {
 	if err := s.refuseOld(tip); err != nil {
 		return err
 	}
-	if err := s.moveBranch(tip, ""); err != nil {
+	// The clone made the branch already, unless the remote's default is another one.
+	head, err := s.Head()
+	if err != nil {
 		return err
 	}
+	if head != tip {
+		if err := s.moveBranch(tip, head); err != nil {
+			return err
+		}
+	}
 	return s.RefreshCopies()
+}
+
+func (s *Store) readFormat() error {
+	objects, err := s.line("rev-parse", "--show-object-format")
+	s.sha256 = objects == "sha256"
+	return err
 }
 
 // Open opens the store at dir, which must belong to address.
@@ -191,11 +205,9 @@ func Open(dir, address string) (*Store, error) {
 	if recorded != address {
 		return nil, fmt.Errorf("%s: %w", dir, ErrOtherAddress)
 	}
-	objects, err := s.line("rev-parse", "--show-object-format")
-	if err != nil {
+	if err := s.readFormat(); err != nil {
 		return nil, err
 	}
-	s.sha256 = objects == "sha256"
 	if err := s.Check(); err != nil {
 		return nil, err
 	}
@@ -209,6 +221,16 @@ func (s *Store) Check() error {
 		if _, err := os.Lstat(filepath.Join(s.dir, ".git", name)); err == nil {
 			return ErrUnfinishedGit
 		}
+	}
+	unmerged, err := s.git("ls-files", "--unmerged", "-z")
+	if err != nil {
+		return err
+	}
+	if len(unmerged) > 0 {
+		return ErrUnfinishedGit
+	}
+	if err := s.checkAddress(); err != nil {
+		return err
 	}
 	branch, err := s.line("symbolic-ref", "-q", "HEAD")
 	if err != nil && !exitedWith(err, 1) {
@@ -226,6 +248,22 @@ func (s *Store) Check() error {
 		return err
 	}
 	return errors.Join(s.refuseOld(head), s.refuseOld(tip))
+}
+
+// checkAddress refuses settings of the store that make git use another address than
+// the one it is given. The user's own settings for all repositories still apply:
+// rewriting https to ssh there is common, and deliberate.
+func (s *Store) checkAddress() error {
+	out, err := s.git("config", "--local", "--includes", "-z", "--name-only", "--list")
+	if err != nil {
+		return err
+	}
+	for _, name := range strings.Split(string(out), "\x00") {
+		if strings.HasPrefix(name, "url.") || strings.HasPrefix(name, "remote."+s.address+".") {
+			return fmt.Errorf("the store's git settings redirect its address (%s); remove that setting first", redact.Text(name))
+		}
+	}
+	return nil
 }
 
 func (s *Store) refuseOld(at CommitID) error {
@@ -264,14 +302,29 @@ func (s *Store) Resolve(short string) (CommitID, error) {
 	if !shortID.MatchString(short) {
 		return "", unknown
 	}
-	id, err := s.line("rev-parse", "--verify", "--quiet", short+"^{commit}")
-	if err != nil {
-		return "", unknown
-	}
-	if ok, err := s.isAncestor(CommitID(id), mainRef); err != nil || !ok {
+	head, err := s.Head()
+	if err != nil || head == "" {
 		return "", errors.Join(unknown, err)
 	}
-	return CommitID(id), nil
+	// Compare with the saves themselves: git would also find a tag of that name.
+	out, err := s.git("rev-list", string(head))
+	if err != nil {
+		return "", err
+	}
+	var match CommitID
+	for _, id := range strings.Fields(string(out)) {
+		if !strings.HasPrefix(id, short) {
+			continue
+		}
+		if match != "" {
+			return "", fmt.Errorf("%q stands for more than one saved version; use more characters", short)
+		}
+		match = CommitID(id)
+	}
+	if match == "" {
+		return "", unknown
+	}
+	return match, nil
 }
 
 func (s *Store) isAncestor(a CommitID, b string) (bool, error) {
@@ -329,6 +382,9 @@ func (s *Store) Load(at CommitID, key string) (Info, Tree, error) {
 		return Info{}, nil, err
 	}
 	e, ok := found[root+infoName]
+	if !ok && len(found) > 0 {
+		return Info{}, nil, fmt.Errorf("project %s in the store: %w", key, errNoInfo)
+	}
 	if !ok {
 		return Info{}, nil, ErrNothingSaved
 	}
@@ -355,9 +411,29 @@ func (s *Store) Load(at CommitID, key string) (Info, Tree, error) {
 			return Info{}, nil, fmt.Errorf("project %s in the store: %q: %w", key, rel, err)
 		}
 		tree[rel] = File{Blob: BlobID(e.id), Exec: e.mode == modeExec}
-		s.known[BlobID(e.id)] = true
 	}
-	return info, tree, nil
+	return info, tree, s.markPresent(tree)
+}
+
+// markPresent remembers which of a tree's blobs the store really has, so that
+// WriteBlob can skip those.
+func (s *Store) markPresent(tree Tree) error {
+	var ids strings.Builder
+	for _, f := range tree {
+		ids.WriteString(string(f.Blob) + "\n")
+	}
+	out, err := command{dir: s.dir, args: []string{"cat-file", "--batch-check"}, in: []byte(ids.String())}.run()
+	if err != nil {
+		return err
+	}
+	for _, l := range strings.Split(string(out), "\n") {
+		if f := strings.Fields(l); len(f) == 3 && f[1] == "blob" {
+			s.known[BlobID(f[0])] = true
+		} else if len(f) > 0 {
+			delete(s.known, BlobID(f[0]))
+		}
+	}
+	return nil
 }
 
 func parseInfo(data []byte) (Info, error) {
@@ -420,17 +496,18 @@ func (s *Store) projectTrees(at CommitID) (map[string]string, error) {
 
 // blobID computes git's name for content.
 func (s *Store) blobID(b []byte) BlobID {
-	header := fmt.Sprintf("blob %d\x00", len(b))
-	if s.sha256 {
-		h := sha256.New()
-		h.Write([]byte(header))
-		h.Write(b)
-		return BlobID(hex.EncodeToString(h.Sum(nil)))
-	}
-	h := sha1.New() //nolint:gosec // git's own object format
-	h.Write([]byte(header))
+	h := s.newBlobHash(int64(len(b)))
 	h.Write(b)
 	return BlobID(hex.EncodeToString(h.Sum(nil)))
+}
+
+func (s *Store) newBlobHash(size int64) hash.Hash {
+	h := sha1.New() //nolint:gosec // git's own object format
+	if s.sha256 {
+		h = sha256.New()
+	}
+	_, _ = fmt.Fprintf(h, "blob %d\x00", size)
+	return h
 }
 
 // WriteBlob stores content exactly as given, without saving it yet.
@@ -452,5 +529,55 @@ func (s *Store) WriteBlob(b []byte) (BlobID, error) {
 
 // ReadBlob returns stored content.
 func (s *Store) ReadBlob(id BlobID) ([]byte, error) {
-	return s.git("cat-file", "blob", string(id))
+	b, err := s.git("cat-file", "blob", string(id))
+	if err != nil {
+		return nil, err
+	}
+	if s.blobID(b) != id {
+		return nil, fmt.Errorf("the store is damaged: %s has other content", id)
+	}
+	return b, nil
+}
+
+// checkBlobs reads blobs back and returns an error unless each has its content.
+func (s *Store) checkBlobs(ids map[BlobID]bool) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	var in strings.Builder
+	for id := range ids {
+		in.WriteString(string(id) + "\n")
+	}
+	r, w := io.Pipe()
+	go func() {
+		_, err := command{dir: s.dir, args: []string{"cat-file", "--batch"}, in: []byte(in.String()), out: w}.run()
+		w.CloseWithError(err)
+	}()
+	defer func() { _ = r.Close() }()
+	buf := bufio.NewReader(r)
+	for range ids {
+		header, err := buf.ReadString('\n')
+		if err != nil {
+			return fmt.Errorf("reading the save back: %w", err)
+		}
+		f := strings.Fields(header)
+		if len(f) != 3 || f[1] != "blob" {
+			return fmt.Errorf("the store is damaged: %s", strings.TrimSpace(header))
+		}
+		size, err := strconv.ParseInt(f[2], 10, 64)
+		if err != nil {
+			return fmt.Errorf("reading the save back: %w", err)
+		}
+		h := s.newBlobHash(size)
+		if _, err := io.CopyN(h, buf, size); err != nil {
+			return fmt.Errorf("reading the save back: %w", err)
+		}
+		if _, err := buf.Discard(1); err != nil {
+			return fmt.Errorf("reading the save back: %w", err)
+		}
+		if hex.EncodeToString(h.Sum(nil)) != f[0] {
+			return fmt.Errorf("the store is damaged: %s has other content", f[0])
+		}
+	}
+	return nil
 }

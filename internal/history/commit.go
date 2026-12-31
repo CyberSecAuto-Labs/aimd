@@ -58,6 +58,15 @@ func (s *Store) Commit(c Change) (CommitID, bool, error) {
 	if !maps.Equal(got, want) {
 		return "", false, errors.New("the new save does not match your files; nothing was saved")
 	}
+	fresh := map[BlobID]bool{}
+	for p, e := range want {
+		if before[p] != e {
+			fresh[BlobID(e.id)] = true
+		}
+	}
+	if err := s.checkBlobs(fresh); err != nil {
+		return "", false, err
+	}
 	if s.beforeMove != nil {
 		s.beforeMove()
 	}
@@ -74,6 +83,9 @@ func (s *Store) after(before map[string]entry, c Change) (map[string]entry, erro
 	maps.DeleteFunc(want, func(p string, _ entry) bool { return strings.HasPrefix(p, root) })
 	if c.Remove {
 		return want, nil
+	}
+	if _, ok := before[root+infoName]; !ok && len(want) != len(before) {
+		return nil, fmt.Errorf("project %s in the store: %w", c.Key, errNoInfo)
 	}
 	info := c.Info
 	info.Format = format
@@ -190,6 +202,13 @@ func (s *Store) RefreshCopies() error {
 	head, err := s.Head()
 	if err != nil || head == "" {
 		return err
+	}
+	attributes := filepath.Join(s.dir, ".git", "info", "attributes")
+	if err := os.MkdirAll(filepath.Dir(attributes), 0o700); err != nil {
+		return fmt.Errorf("refreshing the readable copies: %w", err)
+	}
+	if err := os.WriteFile(attributes, []byte(rawBytes), 0o600); err != nil {
+		return fmt.Errorf("refreshing the readable copies: %w", err)
 	}
 	if _, err := s.git("read-tree", "--reset", "-u", string(head)); err != nil {
 		return fmt.Errorf("refreshing the readable copies: %w", err)

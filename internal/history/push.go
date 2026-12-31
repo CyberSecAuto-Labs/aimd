@@ -39,6 +39,9 @@ func (s *Store) fetch() error {
 // or a refusal is a state, explained by PushProblem, and leaves the save in place.
 func (s *Store) Push() (PushState, error) {
 	s.problem = ""
+	if err := s.checkAddress(); err != nil {
+		return Rejected, err
+	}
 	if err := s.fetch(); err != nil {
 		s.problem = err.Error()
 		return Offline, nil //nolint:nilerr // a state, explained by PushProblem
@@ -205,6 +208,13 @@ func (s *Store) Reachable() error {
 
 // Wipe replaces everything saved, on the remote and here, with one empty save.
 func (s *Store) Wipe(machine string) error {
+	if err := s.checkAddress(); err != nil {
+		return err
+	}
+	head, err := s.Head()
+	if err != nil {
+		return err
+	}
 	out, err := s.git("mktree")
 	if err != nil {
 		return err
@@ -220,12 +230,8 @@ func (s *Store) Wipe(machine string) error {
 	if state != Pushed {
 		return fmt.Errorf("emptying your private repository: %s", s.problem)
 	}
-	head, err := s.Head()
-	if err != nil {
-		return err
-	}
 	if err := s.moveBranch(id, head); err != nil {
-		return err
+		return fmt.Errorf("your private repository is empty now, but the store here was changed meanwhile and still has its files: %w", err)
 	}
 	return s.RefreshCopies()
 }

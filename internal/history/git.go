@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/CyberSecAuto-Labs/aimd/internal/gitcmd"
@@ -29,9 +33,21 @@ var settings = []string{
 	// Refuse names that would become a .git folder on another system.
 	"-c", "core.protectHFS=true",
 	"-c", "core.protectNTFS=true",
-	// A fixed identity, so that commits work without the user's git settings.
-	"-c", "user.name=aimd-bot",
-	"-c", "user.email=aimd-bot@cybersecauto-labs.org",
+	// On macOS git would otherwise look for "é" in one encoding when the saved
+	// name uses the other.
+	"-c", "core.precomposeunicode=false",
+}
+
+// environment applies to every git command in the store.
+var environment = []string{
+	// A fixed identity, whatever the user's git settings and environment say.
+	"GIT_AUTHOR_NAME=aimd-bot",
+	"GIT_AUTHOR_EMAIL=aimd-bot@cybersecauto-labs.org",
+	"GIT_COMMITTER_NAME=aimd-bot",
+	"GIT_COMMITTER_EMAIL=aimd-bot@cybersecauto-labs.org",
+	// Read what is really stored, not what somebody put in its place.
+	"GIT_NO_REPLACE_OBJECTS=1",
+	"GIT_GRAFT_FILE=" + os.DevNull,
 }
 
 // gitError is a failed git command. Its text never contains credentials.
@@ -56,13 +72,21 @@ type command struct {
 	dir   string
 	args  []string // the first one names the command
 	in    []byte
-	index string // alternative index file
-	quiet bool   // never ask for a password or passphrase
+	out   io.Writer // instead of returning the output
+	index string    // alternative index file
+	fresh bool      // dir is not a repository yet
+	quiet bool      // never ask for a password or passphrase
 	limit time.Duration
 }
 
 func (c command) run() ([]byte, error) {
-	full := append([]string{"-C", c.dir}, settings...)
+	full := []string{"-C", c.dir}
+	if !c.fresh {
+		// Named outright, because the repository's own settings can point its
+		// files at another folder.
+		full = append(full, "--git-dir="+filepath.Join(c.dir, ".git"), "--work-tree="+c.dir)
+	}
+	full = append(full, settings...)
 	ctx := context.Background()
 	if c.limit > 0 {
 		var cancel context.CancelFunc
@@ -70,8 +94,11 @@ func (c command) run() ([]byte, error) {
 		defer cancel()
 	}
 	cmd := gitcmd.CommandContext(ctx, append(full, c.args...)...)
-	// After a timeout, helpers such as ssh can outlive git and keep its output open.
+	// After a timeout, let git stop its helpers. One that stays, such as ssh, must
+	// not keep us waiting for its output.
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 5 * time.Second
+	cmd.Env = append(cmd.Env, environment...)
 	if c.index != "" {
 		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+c.index)
 	}
@@ -81,11 +108,17 @@ func (c command) run() ([]byte, error) {
 	cmd.Stdin = bytes.NewReader(c.in)
 	var out, errOut bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errOut
+	if c.out != nil {
+		cmd.Stdout = c.out
+	}
 	if err := cmd.Run(); err != nil {
 		ge := &gitError{verb: c.args[0], output: redact.Text(strings.TrimSpace(errOut.String())), code: -1, err: err}
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
 			ge.code = exit.ExitCode()
+		}
+		if ctx.Err() != nil {
+			ge.output = fmt.Sprintf("no answer within %s; the transfer may or may not have completed", c.limit)
 		}
 		return out.Bytes(), ge
 	}
