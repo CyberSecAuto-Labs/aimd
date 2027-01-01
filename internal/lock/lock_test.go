@@ -15,7 +15,7 @@ import (
 )
 
 func TestAcquireRelease_Basic(t *testing.T) {
-	dir := t.TempDir()
+	dir := storeDir(t)
 	h, err := lock.Acquire(dir, lock.Exclusive)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
@@ -35,7 +35,7 @@ func TestAcquireRelease_Basic(t *testing.T) {
 }
 
 func TestAcquire_CreatesLockFileWithHolder(t *testing.T) {
-	dir := t.TempDir()
+	dir := storeDir(t)
 	h, err := lock.Acquire(dir, lock.Exclusive)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
@@ -52,7 +52,7 @@ func TestAcquire_CreatesLockFileWithHolder(t *testing.T) {
 }
 
 func TestSharedLocksCoexist(t *testing.T) {
-	dir := t.TempDir()
+	dir := storeDir(t)
 	a, err := lock.Acquire(dir, lock.Shared)
 	if err != nil {
 		t.Fatalf("first shared Acquire: %v", err)
@@ -66,7 +66,7 @@ func TestSharedLocksCoexist(t *testing.T) {
 }
 
 func TestExclusiveExcludesShared(t *testing.T) {
-	dir := t.TempDir()
+	dir := storeDir(t)
 	h, err := lock.Acquire(dir, lock.Exclusive)
 	if err != nil {
 		t.Fatalf("Acquire exclusive: %v", err)
@@ -80,7 +80,7 @@ func TestExclusiveExcludesShared(t *testing.T) {
 }
 
 func TestSharedExcludesExclusive(t *testing.T) {
-	dir := t.TempDir()
+	dir := storeDir(t)
 	h, err := lock.Acquire(dir, lock.Shared)
 	if err != nil {
 		t.Fatalf("Acquire shared: %v", err)
@@ -94,7 +94,7 @@ func TestSharedExcludesExclusive(t *testing.T) {
 }
 
 func TestExclusiveContended_Refuses(t *testing.T) {
-	dir := t.TempDir()
+	dir := storeDir(t)
 	h, err := lock.Acquire(dir, lock.Exclusive)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
@@ -115,7 +115,7 @@ func TestExclusiveContended_Refuses(t *testing.T) {
 }
 
 func TestAcquireWaitsThenSucceeds(t *testing.T) {
-	dir := t.TempDir()
+	dir := storeDir(t)
 	h, err := lock.Acquire(dir, lock.Exclusive)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
@@ -141,7 +141,7 @@ func TestAcquireWaitsThenSucceeds(t *testing.T) {
 }
 
 func TestRelease_Idempotent(t *testing.T) {
-	dir := t.TempDir()
+	dir := storeDir(t)
 	h, err := lock.Acquire(dir, lock.Exclusive)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
@@ -157,7 +157,7 @@ func TestRelease_Idempotent(t *testing.T) {
 func TestStaleLockFile_DoesNotBlock(t *testing.T) {
 	// A lock file left behind by a dead process (metadata present, no flock
 	// held) must not block a fresh acquirer.
-	dir := t.TempDir()
+	dir := storeDir(t)
 	lockDir := filepath.Join(dir, ".git")
 	if err := os.MkdirAll(lockDir, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
@@ -174,7 +174,7 @@ func TestStaleLockFile_DoesNotBlock(t *testing.T) {
 }
 
 func TestSubprocess_DeathReleasesLock(t *testing.T) {
-	dir := t.TempDir()
+	dir := storeDir(t)
 	cmd := startLockHolder(t, dir)
 	waitReady(t, dir)
 
@@ -190,7 +190,7 @@ func TestSubprocess_DeathReleasesLock(t *testing.T) {
 }
 
 func TestSubprocess_SignalReleasesLock(t *testing.T) {
-	dir := t.TempDir()
+	dir := storeDir(t)
 	cmd := startLockHolder(t, dir)
 	waitReady(t, dir)
 
@@ -205,7 +205,7 @@ func TestSubprocess_SignalReleasesLock(t *testing.T) {
 }
 
 func TestWatchPresence(t *testing.T) {
-	dir := t.TempDir()
+	dir := storeDir(t)
 
 	// No watcher yet.
 	running, err := lock.WatchRunning(dir)
@@ -258,7 +258,7 @@ func TestWatchPresence(t *testing.T) {
 // The watch-presence lock and the store lock are independent files: holding the
 // store lock must not make WatchRunning report a watcher, and vice versa.
 func TestWatchPresence_IndependentFromStoreLock(t *testing.T) {
-	dir := t.TempDir()
+	dir := storeDir(t)
 
 	h, err := lock.Acquire(dir, lock.Exclusive) // store lock
 	if err != nil {
@@ -332,4 +332,30 @@ func eventuallyAcquirable(dir string) bool {
 		time.Sleep(50 * time.Millisecond)
 	}
 	return false
+}
+
+// Somebody moved the store away. An empty one in its place would be in the way.
+func TestNoLockWithoutAStore(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "store")
+	if l, err := lock.Acquire(dir, lock.Exclusive); err == nil {
+		_ = l.Release()
+		t.Error("a store that is not there was locked")
+	}
+	if l, err := lock.AcquireWatchPresence(dir); err == nil {
+		_ = l.Release()
+		t.Error("a store that is not there is watched")
+	}
+	if _, err := os.Stat(dir); err == nil {
+		t.Error("the folder was created")
+	}
+}
+
+// storeDir is a folder with the .git that a lock file goes into.
+func storeDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
