@@ -192,22 +192,26 @@ func (a *app) serviceStop() error {
 	if yes, err := a.mayReplace(s); err != nil || !yes {
 		return err
 	}
-	if err := a.turnOff(s); err != nil {
+	unsaved, err := a.turnOff(s)
+	if err != nil {
 		return err
 	}
 	a.ok("The service is off. Until `aimd service start`, only `aimd save` and `aimd watch` save your files")
+	if unsaved != "" {
+		a.warn("Its last save failed: %s. Run `aimd save --all`", unsaved)
+	}
 	return nil
 }
 
-// turnOff stops the service and says if its last save failed.
-func (a *app) turnOff(s *service.Service) error {
+// turnOff stops the service. If its last save failed, unsaved says why.
+func (a *app) turnOff(s *service.Service) (unsaved string, err error) {
 	if err := s.Stop(); err != nil {
-		return fmt.Errorf("stopping the service: %w", err)
+		return "", fmt.Errorf("stopping the service: %w", err)
 	}
-	if last, err := home.LoadRunning(a.home); err == nil && last.Unsaved != "" {
-		a.warn("Its last save failed: %s. Run `aimd save --all`", last.Unsaved)
+	if last, err := home.LoadRunning(a.home); err == nil {
+		unsaved = last.Unsaved
 	}
-	return home.ForgetRunning(a.home) //nolint:wrapcheck // says what happened
+	return unsaved, home.ForgetRunning(a.home) //nolint:wrapcheck // says what happened
 }
 
 func (a *app) serviceStatus() error {
@@ -236,8 +240,8 @@ func (a *app) serviceStatus() error {
 	default:
 		a.bad("the service is set up, but it does not run properly. Its log says why")
 	}
-	if !st.Installed {
-		a.warn("It won't start at the next login, because %s is gone. Run `aimd service start`", s.Path())
+	if !st.AtLogin {
+		a.warn("It won't start at the next login. Run `aimd service start`")
 	}
 	a.info("log: %s", logOf(s))
 	return nil

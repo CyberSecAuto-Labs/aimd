@@ -279,7 +279,7 @@ Tell aimd that a project is in this folder now.
 aimd relocate [<project>]
 ```
 
-Run it in the new folder after you moved a project, or on a new machine after cloning it. It does not touch your files. `aimd restore` then puts back those that are missing. Until you have done that, aimd does not take a missing file for deleted without asking.
+Run it in the new folder after you moved a project, or on a new machine after cloning it. It does not touch your files. `aimd restore` then puts back those that are missing. In a new clone, aimd does not take a missing file for deleted without asking, until you have restored or answered.
 
 Also run it after `git init` in a folder that was not a Git repository, before `git add`.
 

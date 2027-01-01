@@ -106,36 +106,30 @@ branches there, and the stores of your other machines, keep what they have.`,
 }
 
 func (a *app) reset(e *engine.Engine, remote bool) error {
-	s, on, err := a.serviceOn()
+	s, st, err := a.backgroundService()
 	if err != nil {
-		a.warn("aimd cannot tell whether its background service is on: %s", oneLine(err.Error()))
-	} else if on {
-		if exists, ours, err := s.Ours(); err != nil {
-			return err //nolint:wrapcheck // says what happened
-		} else if exists && !ours {
-			return fmt.Errorf("%s was not written by aimd; run `aimd service stop` first", s.Path())
+		return fmt.Errorf("the background service cannot be stopped: %w", err)
+	}
+	on := st.Installed || st.Running
+	if on {
+		if err := mustBeOurs(s); err != nil {
+			return err
 		}
 	}
 	plan, err := e.PlanReset(remote, on)
 	if err != nil {
 		return err //nolint:wrapcheck // says what to do
 	}
-	if len(plan.Projects) == 0 && !remote {
-		a.plain("No project is recorded on this machine, so there is nothing to forget")
+	nothing := len(plan.Projects) == 0 && !remote
+	if nothing && !on {
+		a.nothingToForget()
 		return nil
 	}
 	for _, k := range plan.Projects {
 		a.info("%s at %s", k.Name, k.Root)
 	}
 	if a.dryRun {
-		a.ok("Would forget %s on this machine", count(len(plan.Projects), "project"))
-		if remote {
-			a.ok("Would empty your private repository, with its history")
-		}
-		if on {
-			a.ok("Would stop the background service")
-		}
-		return a.dry()
+		return a.wouldReset(plan, on)
 	}
 	if yes, err := a.confirmReset(plan, on); err != nil || !yes {
 		return err
@@ -144,6 +138,10 @@ func (a *app) reset(e *engine.Engine, remote bool) error {
 		if plan, err = a.stopFor(e, s, plan); err != nil {
 			return err
 		}
+	}
+	if nothing && len(plan.Projects) == 0 {
+		a.nothingToForget()
+		return nil
 	}
 	r, err := e.Reset(plan)
 	a.forgotten(r, len(plan.Projects))
@@ -159,26 +157,64 @@ func (a *app) reset(e *engine.Engine, remote bool) error {
 	return nil
 }
 
-// serviceOn returns the background service, and whether there is one to stop.
-func (a *app) serviceOn() (*service.Service, bool, error) {
+func (a *app) wouldReset(plan engine.ResetPlan, on bool) error {
+	if len(plan.Projects) > 0 || plan.Remote {
+		a.ok("Would forget %s on this machine", count(len(plan.Projects), "project"))
+	}
+	if plan.Remote {
+		a.ok("Would empty your private repository, with its history")
+	}
+	if on {
+		a.ok("Would stop the background service")
+	}
+	return a.dry()
+}
+
+func (a *app) nothingToForget() {
+	a.plain("No project is recorded on this machine, so there is nothing to forget")
+}
+
+// backgroundService returns the service, or nothing if there is none to care about. An
+// error means that there is a definition, and no answer from the system.
+func (a *app) backgroundService() (*service.Service, service.State, error) {
 	s, err := service.For(a.home)
 	if errors.Is(err, service.ErrUnsupported) {
-		return nil, false, nil
+		return nil, service.State{}, nil
 	}
 	if err != nil {
-		return nil, false, err //nolint:wrapcheck // says what happened
+		return nil, service.State{}, err //nolint:wrapcheck // says what happened
 	}
 	st, err := s.State()
-	return s, err == nil && (st.Installed || st.Running), err //nolint:wrapcheck // says what happened
+	if err != nil && !st.Installed {
+		if _, _, unreadable := s.Ours(); unreadable == nil {
+			return s, st, nil // should one run anyway, its lock tells
+		}
+	}
+	return s, st, err //nolint:wrapcheck // says what happened
+}
+
+func mustBeOurs(s *service.Service) error {
+	exists, ours, err := s.Ours()
+	if err == nil && exists && !ours {
+		err = fmt.Errorf("%s was not written by aimd; run `aimd service stop` first", s.Path())
+	}
+	return err //nolint:wrapcheck // says what happened
 }
 
 // stopFor stops the service for a reset. Its last save may have changed what the user
 // was asked about. That makes no difference as long as nothing is emptied.
 func (a *app) stopFor(e *engine.Engine, s *service.Service, plan engine.ResetPlan) (engine.ResetPlan, error) {
-	if err := a.turnOff(s); err != nil {
+	if err := mustBeOurs(s); err != nil { // the question may have been open for long
+		return plan, err
+	}
+	unsaved, err := a.turnOff(s)
+	if err != nil {
 		return plan, err
 	}
 	a.ok("The background service is off. `aimd service start` turns it on again")
+	if unsaved != "" {
+		return plan, fmt.Errorf("its last save failed: %s. Run `aimd save --all`, and then reset again", unsaved)
+	}
 	if plan.Remote {
 		return plan, nil
 	}
@@ -186,7 +222,9 @@ func (a *app) stopFor(e *engine.Engine, s *service.Service, plan engine.ResetPla
 	if err != nil {
 		return plan, err //nolint:wrapcheck // says what to do
 	}
-	same := slices.EqualFunc(plan.Projects, now.Projects, func(a, b engine.Known) bool { return a.Key == b.Key && a.Root == b.Root })
+	same := slices.EqualFunc(plan.Projects, now.Projects, func(a, b engine.Known) bool {
+		return a.Key == b.Key && a.Root == b.Root && slices.Equal(a.Tracked, b.Tracked) && slices.Equal(a.Except, b.Except)
+	})
 	if !same {
 		return plan, nil // Reset will say so
 	}
@@ -196,7 +234,10 @@ func (a *app) stopFor(e *engine.Engine, s *service.Service, plan engine.ResetPla
 func (a *app) confirmReset(plan engine.ResetPlan, on bool) (bool, error) {
 	if !plan.Remote {
 		question := fmt.Sprintf("Forget %s on this machine", count(len(plan.Projects), "project"))
-		if on {
+		switch {
+		case len(plan.Projects) == 0:
+			return a.mustConfirm("Stop the background service?")
+		case on:
 			question += ", and stop the background service"
 		}
 		return a.mustConfirm(question + "? The files stay, and Git can see them afterwards")

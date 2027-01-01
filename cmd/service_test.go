@@ -394,7 +394,7 @@ func TestResetStopsTheService(t *testing.T) {
 func saveOnStop(t *testing.T, u *user, dir string) {
 	t.Helper()
 	line := "bootout*|\"--user disable\"*) rm -f on;;"
-	git := "git -C '" + u.StoreDir() + "' commit -q --allow-empty -m 'save\n\nAimd-Verb: save\nAimd-Machine: laptop'"
+	git := "env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C '" + u.StoreDir() + "' commit -q --allow-empty -m 'save\n\nAimd-Verb: save\nAimd-Machine: laptop'"
 	for _, name := range []string{"launchctl", "systemctl"} {
 		p := filepath.Join(dir, name)
 		b, err := os.ReadFile(p)
@@ -421,7 +421,73 @@ func TestResetAfterTheLastSaveOfTheService(t *testing.T) {
 	u.started(t, s, false)
 
 	u.ok("service", "start")
+	before := testkit.Git(t, u.StoreDir(), "rev-parse", "main")
 	wantText(t, u.ok("reset", "--yes"), "✓ The background service is off", "✓ Forgot 1 project")
+	if testkit.Git(t, u.StoreDir(), "rev-parse", "main") == before {
+		t.Error("the service saved nothing, so this shows nothing")
+	}
+}
+
+// A yes is about what was there when the question was asked.
+func TestResetWhenTheServiceChangedMeanwhile(t *testing.T) {
+	t.Run("another tracked file", func(t *testing.T) {
+		u, _, _ := withManager(t)
+		u.ok("service", "start")
+		out, err := u.answerAfter(func() {
+			u.Git.Write("private.txt", "1")
+			u.Track(u.Git, "private.txt")
+		}, "y\n", "reset")
+		mustNotWork(t, out, err)
+		wantText(t, out, "`aimd service start` turns it on again")
+		gitAdds(t, u, "src/main.go")
+	})
+	t.Run("another definition", func(t *testing.T) {
+		u, _, s := withManager(t)
+		u.ok("service", "start")
+		out, err := u.answerAfter(func() {
+			if err := os.WriteFile(s.Path(), []byte("mine"), 0o600); err != nil {
+				t.Error(err)
+			}
+		}, "y\n", "reset")
+		mustNotWork(t, out, err, "was not written by aimd")
+		if b, err := os.ReadFile(s.Path()); err != nil || string(b) != "mine" {
+			t.Errorf("the definition is %q, %v", b, err)
+		}
+		gitAdds(t, u, "src/main.go")
+	})
+}
+
+// Its files would not be saved by anything afterwards.
+func TestResetAfterAFailedLastSave(t *testing.T) {
+	u, _, s := withManager(t)
+	u.ok("service", "start")
+	failed := home.Running{PID: 4242, Unsaved: "no space"}
+	if err := failed.Save(u.Home); err != nil {
+		t.Fatal(err)
+	}
+	out, err := u.run("reset", "--yes")
+	mustNotWork(t, out, err, "no space", "aimd save --all")
+	u.started(t, s, false)
+	gitAdds(t, u, "src/main.go")
+	u.ok("save", "--all")
+	wantText(t, u.ok("reset", "--yes"), "✓ Forgot 1 project")
+}
+
+func TestResetWithoutProjects(t *testing.T) {
+	u, _, s := withManager(t)
+	u.ok("remove", "--yes")
+	u.ok("service", "start")
+	out := u.ok("reset", "--dry-run")
+	wantText(t, out, "Would stop the background service")
+	if strings.Contains(out, "0 projects") {
+		t.Errorf("out:\n%s", out)
+	}
+	out, err := u.answer("y\n", "reset")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantText(t, out, "Stop the background service?", "✓ The background service is off", "nothing to forget")
+	u.started(t, s, false)
 }
 
 func TestResetWithATerminalAsWell(t *testing.T) {
@@ -468,12 +534,32 @@ func TestResetAndAnUnusualService(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	wantText(t, u.ok("reset", "--yes"), "✓ Forgot 1 project")
+	// Without a definition, there is no reason to speak of a service.
+	if out := u.ok("doctor"); strings.Contains(out, "background service") {
+		t.Errorf("doctor:\n%s", out)
+	}
+	if err := os.WriteFile(s.Path(), s.Render(service.Definition{Program: u.program}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = u.run("doctor")
+	mustNotWork(t, out, err)
+	wantText(t, out, "✗ the background service", "no answer")
+	out, err = u.run("reset", "--yes")
+	mustNotWork(t, out, err, "no answer")
+	gitAdds(t, u, "src/main.go")
+	if err := os.Remove(s.Path()); err != nil {
+		t.Fatal(err)
+	}
+	out = u.ok("reset", "--yes")
+	wantText(t, out, "✓ Forgot 1 project")
+	if strings.Contains(out, "service") {
+		t.Errorf("reset:\n%s", out)
+	}
 }
 
 func TestDoctorAndTheService(t *testing.T) {
 	u, dir, s := withManager(t)
-	if out := u.ok("doctor"); strings.Contains(out, "service") {
+	if out := u.ok("doctor"); strings.Contains(out, "background service") {
 		t.Errorf("it speaks of a service that is off:\n%s", out)
 	}
 	u.ok("service", "start")
