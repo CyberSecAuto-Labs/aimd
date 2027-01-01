@@ -43,6 +43,12 @@ func TestTextIsNotCode(t *testing.T) {
 		if !slices.Equal(got[len(got)-2:], []string{"aimd", text}) {
 			t.Errorf("osascript got %q", got)
 		}
+		if err := send("linux", "aimd", text); err != nil {
+			t.Fatal(err)
+		}
+		if got := args(); !slices.Equal(got, []string{"--app-name=aimd", "--", "aimd", strings.ReplaceAll(text, "&", "&amp;")}) {
+			t.Errorf("notify-send got %q", got)
+		}
 		if slices.ContainsFunc(got[:len(got)-2], func(a string) bool { return strings.Contains(a, text) && text != "-e" }) {
 			t.Errorf("the text is part of the script: %q", got)
 		}
