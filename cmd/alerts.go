@@ -95,7 +95,7 @@ func (l *alerts) failing(key, name string, err error) {
 	case err == nil:
 		l.about("failing "+key, "")
 	case l.now().Sub(since) < failsTooLong:
-	case key == "":
+	case key == "", key == unsent:
 		l.about("failing ", "Saving fails. Run `aimd status --all` to see why", "it")
 	default:
 		l.about("failing "+key, name+": saving fails. Run `aimd status` there", "it")

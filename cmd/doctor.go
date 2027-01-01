@@ -51,6 +51,7 @@ func (a *app) doctor(e *engine.Engine, all bool) error {
 		a.ok("your private repository can be reached")
 	}
 
+	good := a.examineService()
 	known, err := e.Projects()
 	if err != nil {
 		return err //nolint:wrapcheck // says what to do
@@ -62,7 +63,6 @@ func (a *app) doctor(e *engine.Engine, all bool) error {
 		}
 		known = []engine.Known{{Project: p}}
 	}
-	good := a.examineService()
 	for _, k := range known {
 		if k.Root == "" {
 			continue
@@ -96,6 +96,8 @@ func (a *app) examineService() bool {
 		a.bad("the background service runs %s, which is not there any more. Run `aimd service start`", st.Program)
 	case !st.Running || st.PID != now.PID:
 		a.bad("the background service does not run as it should. Its log says why: %s", logOf(s))
+	case now.Problem != "":
+		a.bad("the background service runs, but cannot save: %s", now.Problem)
 	case !st.AtLogin:
 		a.bad("the background service won't start at the next login. Run `aimd service start`")
 	default:
