@@ -30,7 +30,11 @@ jobs:
           go-version: "stable"
           cache: true
       - name: Put known bugs back in and expect a test to fail for each
-        run: go test -tags planted -run TestPlantedBugs -timeout=20m -v ./scripts/
+        # go test also succeeds if no test has that name, so look for the result.
+        shell: bash
+        run: |
+          go test -tags planted -run '^TestPlantedBugs$' -timeout=20m -v ./scripts/ | tee result
+          grep -q '^--- PASS: TestPlantedBugs ' result
 
   random-sequences:
     name: random-sequences
@@ -44,4 +48,7 @@ jobs:
           go-version: "stable"
           cache: true
       - name: Compare 200 random sequences with a simple model
-        run: go test -run TestRandomSequences -timeout=30m ./internal/engine/
+        shell: bash
+        run: |
+          go test -run '^TestRandomSequences$' -timeout=30m -v ./internal/engine/ | tee result
+          grep -q '^--- PASS: TestRandomSequences ' result
