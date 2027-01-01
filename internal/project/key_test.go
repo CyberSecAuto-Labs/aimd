@@ -200,3 +200,19 @@ func TestSameRemote(t *testing.T) {
 		}
 	}
 }
+
+func TestDeriveKeyLeavesCredentialsOut(t *testing.T) {
+	for _, address := range []string{
+		"HTTPS://user:tok@example.com/org/app.git",
+		"https://example.com/org/app.git?token=tok",
+		"https://example.com/org/app#tok",
+		"ftps://user:tok@example.com/org/app",
+		"git+https://tok@example.com/org/app.git",
+		"SSH://git:tok@example.com:22/org/app.git",
+	} {
+		key, err := project.DeriveKey(address)
+		if err != nil || key != "example.com~org~app" {
+			t.Errorf("DeriveKey(%q) = %q, %v", address, key, err)
+		}
+	}
+}
