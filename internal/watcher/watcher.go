@@ -31,7 +31,9 @@ type Config struct {
 	// it can wait during constant changes. Every Sweep, all projects are saved, because
 	// changes can be missed.
 	Quiet, Longest, Sweep time.Duration
-	Log                   func(string) // may be nil
+	// Grace is how long Run may still save after its context ended, 15 seconds if zero.
+	Grace time.Duration
+	Log   func(string) // may be nil
 }
 
 // Target is a project to watch.
@@ -49,6 +51,7 @@ type Watcher struct {
 	wait *Debouncer
 	todo *todo
 
+	ticks <-chan time.Time // for tests, instead of Sweep
 	// Used by Run only.
 	targets []Target
 	folders map[string]fs.FileInfo // the watched folders, and which ones they were
@@ -58,6 +61,9 @@ type Watcher struct {
 func New(cfg Config) (*Watcher, error) {
 	if cfg.Projects == nil || cfg.Save == nil || cfg.Sweep <= 0 {
 		return nil, errors.New("the watcher needs projects, a way to save them, and a time between sweeps")
+	}
+	if cfg.Grace <= 0 {
+		cfg.Grace = 15 * time.Second
 	}
 	if cfg.Log == nil {
 		cfg.Log = func(string) {}
@@ -72,8 +78,27 @@ func New(cfg Config) (*Watcher, error) {
 }
 
 // Run saves every project, then watches until ctx ends. Then it saves what has
-// changed since, and returns an error if that did not work.
+// changed since, and returns an error if that did not work, or takes too long. A save
+// that is still going on is left alone: it may be stopped at any point.
 func (w *Watcher) Run(ctx context.Context) error {
+	done := make(chan error, 1)
+	go func() { done <- w.run(ctx) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(w.cfg.Grace):
+		left := append(w.wait.Pending(), w.todo.abandon()...)
+		slices.Sort(left)
+		return fmt.Errorf("stopped before these projects were saved: %s", strings.Join(slices.Compact(left), ", "))
+	}
+}
+
+func (w *Watcher) run(ctx context.Context) error {
 	defer func() { _ = w.fs.Close() }()
 	var failed error
 	saved := make(chan struct{})
@@ -83,12 +108,16 @@ func (w *Watcher) Run(ctx context.Context) error {
 	}()
 
 	w.sweep()
-	tick := time.NewTicker(w.cfg.Sweep)
-	defer tick.Stop()
+	ticks := w.ticks
+	if ticks == nil {
+		tick := time.NewTicker(w.cfg.Sweep)
+		defer tick.Stop()
+		ticks = tick.C
+	}
 	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
-		case <-tick.C:
+		case <-ticks:
 			w.sweep()
 		case e := <-w.fs.Events:
 			w.event(e)
@@ -129,7 +158,9 @@ func (w *Watcher) save() error {
 			delete(logged, key)
 			continue
 		}
-		if !w.todo.again(func() { w.wait.Trigger(key) }) {
+		if again, wanted := w.todo.again(key, func() { w.wait.Trigger(key) }); !wanted {
+			delete(logged, key)
+		} else if !again {
 			failed = errors.Join(failed, fmt.Errorf("saving %s: %w", key, err))
 		} else if logged[key] != err.Error() {
 			logged[key] = err.Error()
@@ -166,6 +197,8 @@ func (w *Watcher) renew() {
 	if err != nil {
 		w.cfg.Log("reading the list of projects: " + err.Error())
 		targets = w.targets
+	} else {
+		w.todo.only(targets)
 	}
 	w.targets = targets
 	wanted := map[string]bool{}
@@ -173,7 +206,9 @@ func (w *Watcher) renew() {
 		for _, tracked := range t.Tracked {
 			dir := filepath.Join(t.Root, filepath.FromSlash(tracked.Path))
 			if !tracked.Dir {
-				w.watch(filepath.Dir(dir), wanted)
+				if dir = filepath.Dir(dir); reachable(t.Root, dir) {
+					w.watch(dir, wanted)
+				}
 				continue
 			}
 			w.tree(t, dir, wanted)
@@ -188,6 +223,9 @@ func (w *Watcher) renew() {
 
 // tree watches dir and the folders below it, except those that are never saved.
 func (w *Watcher) tree(t Target, dir string, wanted map[string]bool) {
+	if !reachable(t.Root, dir) {
+		return
+	}
 	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || !d.IsDir() {
 			return nil //nolint:nilerr // a save reports what cannot be read
@@ -201,6 +239,17 @@ func (w *Watcher) tree(t Target, dir string, wanted map[string]bool) {
 		w.watch(p, wanted)
 		return nil
 	})
+}
+
+// reachable reports whether no folder from root to dir is a symlink. A save does not
+// follow those, and what is behind them is none of aimd's business.
+func reachable(root, dir string) bool {
+	for ; dir != root; dir = filepath.Dir(dir) {
+		if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() || dir == filepath.Dir(dir) {
+			return false
+		}
+	}
+	return true
 }
 
 func (w *Watcher) watch(dir string, wanted map[string]bool) {
@@ -231,9 +280,6 @@ func (w *Watcher) forget(dir string) {
 }
 
 func (w *Watcher) event(e fsnotify.Event) {
-	if !e.Has(fsnotify.Write | fsnotify.Create | fsnotify.Rename | fsnotify.Remove) {
-		return
-	}
 	if e.Has(fsnotify.Rename | fsnotify.Remove) {
 		if _, ok := w.folders[e.Name]; ok {
 			w.forget(e.Name)
@@ -287,6 +333,8 @@ type todo struct {
 	mu           sync.Mutex
 	changed      *sync.Cond
 	keys         []string
+	saving       string          // the project that next returned
+	wanted       map[string]bool // the projects there are, nil if not known yet
 	last, closed bool
 }
 
@@ -299,35 +347,66 @@ func newTodo() *todo {
 func (q *todo) add(key string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if !slices.Contains(q.keys, key) {
+	if q.has(key) && !slices.Contains(q.keys, key) {
 		q.keys = append(q.keys, key)
 		q.changed.Signal()
 	}
+}
+
+func (q *todo) has(key string) bool { return q.wanted == nil || q.wanted[key] }
+
+// only drops all projects that are not among these.
+func (q *todo) only(targets []Target) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.wanted = map[string]bool{}
+	for _, t := range targets {
+		q.wanted[t.Key] = true
+	}
+	q.keys = slices.DeleteFunc(q.keys, func(key string) bool { return !q.wanted[key] })
+}
+
+// abandon empties the list and returns what was on it or is being saved.
+func (q *todo) abandon() []string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	left := q.keys
+	if q.saving != "" {
+		left = append([]string{q.saving}, left...)
+	}
+	q.keys, q.wanted, q.closed = nil, map[string]bool{}, true
+	q.changed.Broadcast()
+	return left
 }
 
 // next waits for a project. ok is false once the list is closed and empty.
 func (q *todo) next() (key string, ok bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.saving = ""
 	for len(q.keys) == 0 {
 		if q.closed {
 			return "", false
 		}
 		q.changed.Wait()
 	}
-	key, q.keys = q.keys[0], q.keys[1:]
-	return key, true
+	q.saving, q.keys = q.keys[0], q.keys[1:]
+	return q.saving, true
 }
 
-// again plans another try, unless this is the last round.
-func (q *todo) again(try func()) bool {
+// again plans another try, unless this is the last round or the project is not
+// wanted any more.
+func (q *todo) again(key string, try func()) (again, wanted bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if !q.has(key) {
+		return false, false
+	}
 	if q.last {
-		return false
+		return false, true
 	}
 	try()
-	return true
+	return true, true
 }
 
 func (q *todo) lastRound() {
