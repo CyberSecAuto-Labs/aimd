@@ -108,6 +108,11 @@ func (s *session) saveLate(path string, c projfs.Content) (history.CommitID, err
 	if !covered(s.info, path) || excepted(s.info, path) {
 		return "", nil // the user untracked it since
 	}
+	for p := range s.files {
+		if p != path && (under(p, path) || under(path, p)) {
+			return "", nil // a folder has taken its place, or the place of one above it
+		}
+	}
 	_, ok, err := s.maySave(path, c)
 	if err != nil || !ok {
 		return "", err

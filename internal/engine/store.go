@@ -91,21 +91,23 @@ func (e *Engine) PlanReset(remote, watched bool) (ResetPlan, error) {
 		return ResetPlan{}, err
 	}
 	defer s.end()
-	return s.planReset(remote, watched)
+	if !e.DryRun && !watched {
+		if running, err := lock.WatchRunning(e.Store.Dir()); err != nil {
+			return ResetPlan{}, fmt.Errorf("looking for `aimd watch`: %w", err)
+		} else if running {
+			return ResetPlan{}, errWatching
+		}
+	}
+	return s.planReset(remote)
 }
 
-func (s *session) planReset(remote, watched bool) (plan ResetPlan, err error) {
+var errWatching = errors.New("`aimd watch` is running; stop it first")
+
+func (s *session) planReset(remote bool) (plan ResetPlan, err error) {
 	plan.Remote = remote
-	if !s.e.DryRun {
-		if running, err := lock.WatchRunning(s.e.Store.Dir()); err != nil {
-			return plan, fmt.Errorf("looking for `aimd watch`: %w", err)
-		} else if running && !watched {
-			return plan, errors.New("`aimd watch` is running; stop it first")
-		}
-		if remote {
-			if err := s.e.Store.Refresh(); err != nil {
-				return plan, fmt.Errorf("looking at your private repository: %w", err)
-			}
+	if !s.e.DryRun && remote {
+		if err := s.e.Store.Refresh(); err != nil {
+			return plan, fmt.Errorf("looking at your private repository: %w", err)
 		}
 	}
 	if plan.here, plan.there, err = s.e.Store.Tips(); err != nil {
@@ -143,7 +145,16 @@ func (e *Engine) Reset(plan ResetPlan) (ResetReport, error) {
 	if e.DryRun {
 		return r, nil
 	}
-	now, err := s.planReset(plan.Remote, false)
+	// Nor may one start until this is done: it would save projects again.
+	blocked, err := lock.BlockWatch(e.Store.Dir())
+	if lock.IsBusy(err) {
+		return r, errWatching
+	}
+	if err != nil {
+		return r, fmt.Errorf("looking for `aimd watch`: %w", err)
+	}
+	defer func() { _ = blocked.Release() }()
+	now, err := s.planReset(plan.Remote)
 	if err != nil {
 		return r, err
 	}
