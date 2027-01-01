@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/CyberSecAuto-Labs/aimd/internal/redact"
 )
@@ -90,7 +91,9 @@ type Store struct {
 	address string
 	sha256  bool
 	problem string
-	known   map[BlobID]bool // blobs certainly in the store
+
+	mu    sync.Mutex      // guards known: a look at the store may run beside a save
+	known map[BlobID]bool // blobs certainly in the store
 
 	beforeMove func() // for tests
 }
@@ -439,6 +442,8 @@ func (s *Store) markPresent(tree Tree) error {
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, l := range strings.Split(string(out), "\n") {
 		if f := strings.Fields(l); len(f) == 3 && f[1] == "blob" {
 			s.known[BlobID(f[0])] = true
@@ -526,7 +531,10 @@ func (s *Store) newBlobHash(size int64) hash.Hash {
 // WriteBlob stores content exactly as given, without saving it yet.
 func (s *Store) WriteBlob(b []byte) (BlobID, error) {
 	want := s.blobID(b)
-	if s.known[want] {
+	s.mu.Lock()
+	known := s.known[want]
+	s.mu.Unlock()
+	if known {
 		return want, nil
 	}
 	out, err := command{dir: s.dir, args: []string{"hash-object", "-w", "--no-filters", "--stdin"}, in: b}.run()
@@ -536,6 +544,8 @@ func (s *Store) WriteBlob(b []byte) (BlobID, error) {
 	if got := BlobID(strings.TrimSpace(string(out))); got != want {
 		return "", fmt.Errorf("git stored %s instead of %s", got, want)
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.known[want] = true
 	return want, nil
 }
