@@ -30,7 +30,7 @@ Set up aimd with your private repository.
 aimd init [<url>]
 ```
 
-Use a new, empty repository, or one that aimd already uses on another machine. aimd refuses a repository written by `v0.1.0-alpha.12` or older.
+Use a new, empty repository, or one that aimd already uses on another machine. aimd refuses one that holds anything else, because others may be able to read it. It also refuses a repository written by `v0.1.0-alpha.12` or older.
 
 The name of this machine is saved with each version. Choose another one with `--machine`.
 
@@ -62,7 +62,7 @@ Inside a tracked folder, aimd leaves out:
 
 - files that look like [secrets](#secrets), until you agree
 - files over 50 MiB
-- symlinks, and folders that are Git checkouts of their own
+- symlinks, and folders that are Git checkouts of their own. If a tracked folder becomes one later, its own Git can see your files, and aimd warns you
 - what you untracked
 
 | Flag | Description |
@@ -78,6 +78,21 @@ aimd asks before it saves:
 - any file with a private key in it (`-----BEGIN … PRIVATE KEY-----`)
 
 Nothing else counts as a secret: a password in `notes.txt` is saved without a question. aimd remembers your answer, also when the file changes, but asks again about a new private key. Files you said no to are left out of search as well. A new one can be found by search until the next save.
+
+### Renaming a tracked file or folder
+
+The rule that hides `notes/` from Git does not know that you renamed it to `ideas/`, so **Git can see your files under the new name** until the next save:
+
+```
+$ aimd save
+? notes/ is now ideas/, where Git can see it. Hide and save it there? [y/N] y
+✓ Tracking ideas/ instead of notes/
+✓ Saved 12 new
+```
+
+aimd recognizes files by their content, so at least half of a folder must be unchanged. The background service cannot ask, and shows a notification about a minute after you renamed something. Do not run `git add .` before you have answered.
+
+This needs a Git repository: in a plain folder, aimd only asks whether the old files are deleted. The versions saved before are listed under the old name, for example with `aimd log notes`.
 
 ### Git commands that replace or delete your files
 
@@ -114,6 +129,7 @@ A save never changes files in the project. Without a connection, it is kept on t
 aimd asks:
 
 - before it saves a file that looks like a secret. It remembers the answer
+- before it follows a tracked file or folder that you [renamed](#renaming-a-tracked-file-or-folder)
 - before it records more than one file as deleted, or a tracked folder that is gone or empty. That could also be a drive that is not connected
 - before it goes on after another machine has saved something, in any project. Until you answer, saves stay on this machine. After a yes, this machine's files continue **in every project**. A project that only the other machine has is not in the newest save any more. All of its versions stay in the history of the repository
 
@@ -207,6 +223,7 @@ It runs [`aimd watch`](#aimd-watch), which says when files are saved. The system
 **Notifications.** The service cannot ask you anything, so a notification says when:
 
 - a file looks like a secret, or several files are gone, and it needs your answer
+- something private was renamed, and the project's Git can see it
 - the project's Git can see a private file
 - another machine has saved something, so nothing is pushed until you decide
 - saving has failed for 15 minutes, or nothing could be pushed for a day
