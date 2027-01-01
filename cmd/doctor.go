@@ -61,15 +61,15 @@ func (a *app) doctor(e *engine.Engine, all bool) error {
 		known = []engine.Known{{Project: p}}
 	}
 	good := true
-	var last engine.Status
 	for _, k := range known {
 		if k.Root == "" {
 			continue
 		}
-		st, ok := a.examine(e, k)
-		last, good = st, good && ok
+		good = a.examine(e, k) && good
 	}
-	a.storeStatus(last)
+	if err := a.storeStatus(e); err != nil {
+		return err
+	}
 	if !good {
 		return errProblems
 	}
@@ -78,29 +78,29 @@ func (a *app) doctor(e *engine.Engine, all bool) error {
 }
 
 // examine checks one project and reports whether nothing is broken.
-func (a *app) examine(e *engine.Engine, k engine.Known) (engine.Status, bool) {
+func (a *app) examine(e *engine.Engine, k engine.Known) bool {
 	// Links of an old aimd are the reason for most else, and can be there before
 	// anything is tracked.
 	links, err := e.OldLinks(k.Project)
 	if err != nil {
 		a.bad("%s: %v", k.Name, err)
-		return engine.Status{}, false
+		return false
 	}
 	for _, p := range links {
 		a.bad("%s is a link into the store of an old aimd. Replace it with a copy of its file, then track that", p)
 	}
 	if k.Problem != nil {
 		a.bad("%s: %v", k.Name, k.Problem)
-		return engine.Status{}, false
+		return false
 	}
 	st, err := e.Status(k.Project)
 	if errors.Is(err, engine.ErrNotTracked) {
 		a.notTracked(k.Project)
-		return st, len(links) == 0
+		return len(links) == 0
 	}
 	if err != nil {
 		a.bad("%s: %v", k.Name, err)
-		return st, false
+		return false
 	}
 	visible := st.Visible
 	st.Visible = nil // worse here than in status
@@ -108,5 +108,5 @@ func (a *app) examine(e *engine.Engine, k engine.Known) (engine.Status, bool) {
 	for _, p := range visible {
 		a.bad("%s can be seen by Git, because a rule in this project's .gitignore shows it. Change that rule", p)
 	}
-	return st, len(links)+len(visible) == 0
+	return len(links)+len(visible) == 0
 }

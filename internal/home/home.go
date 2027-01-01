@@ -101,10 +101,13 @@ func Tighten(dir, store string) error {
 	}
 	for _, d := range []string{dir, store} {
 		fi, err := os.Stat(d)
-		if errors.Is(err, os.ErrNotExist) || err == nil && fi.Mode().Perm()&0o077 == 0 {
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		if err == nil {
+		if err == nil && !fi.IsDir() {
+			return fmt.Errorf("%s is not a folder", d)
+		}
+		if err == nil && fi.Mode().Perm()&0o077 != 0 {
 			err = os.Chmod(d, 0o700) //nolint:gosec // a folder needs the execute bit
 		}
 		if err != nil {

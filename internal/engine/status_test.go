@@ -9,11 +9,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/CyberSecAuto-Labs/aimd/internal/capture"
 	"github.com/CyberSecAuto-Labs/aimd/internal/engine"
+	"github.com/CyberSecAuto-Labs/aimd/internal/history"
 	"github.com/CyberSecAuto-Labs/aimd/internal/testkit"
 )
 
@@ -51,6 +53,19 @@ func everything(t *testing.T, dirs ...string) map[string]string {
 		}
 	}
 	return found
+}
+
+// mustNotAsk fails the test if anything is asked.
+type mustNotAsk struct{ t *testing.T }
+
+func (a mustNotAsk) Secret(path string) (save, answered bool) {
+	a.t.Errorf("asked about %s", path)
+	return true, true
+}
+
+func (a mustNotAsk) Deletions(paths []string) (record, answered bool) {
+	a.t.Errorf("asked about deleting %q", paths)
+	return true, true
 }
 
 func TestStatusClean(t *testing.T) {
@@ -103,7 +118,7 @@ func TestStatusWritesNothing(t *testing.T) {
 	w.Git.Write("notes/a", "a 2")
 	w.Git.Write("notes/.env", "TOKEN=1")
 	w.Git.Remove("AGENTS.md")
-	w.Ask = yes{} // must not be asked
+	w.Ask = mustNotAsk{t}
 	w.Now = w.Now.Add(48 * time.Hour)
 	before := everything(t, w.Git.Root, w.Home, w.Remote)
 	st := status(t, w, w.Git)
@@ -178,6 +193,10 @@ func TestStatusSearchRules(t *testing.T) {
 		"something else too": func(f *testkit.Folder) { f.Write(".ignore", f.Read(".ignore")+"*.log\n") },
 		// The next save adds a rule for it, but everything tracked is found already.
 		"something new to leave out": func(f *testkit.Folder) { f.Write("notes/.env", "TOKEN=1") },
+		// A file that could not be saved has become one that is.
+		"still left out": func(f *testkit.Folder) {
+			f.Write(".ignore", strings.Replace(f.Read(".ignore"), "\n# <<<", "\n/notes/a\n# <<<", 1))
+		},
 	} {
 		w := tracked(t)
 		change(w.Git)
@@ -348,7 +367,12 @@ func TestForgetCrashEverywhere(t *testing.T) {
 			return err //nolint:wrapcheck // a test
 		},
 		Between: func(w *testkit.World) { w.Save(w.Plain) },
-		Stopped: func(t *testing.T, w *testkit.World, _ string) { wantFiles(t, w.Git, trackedFiles) },
+		Stopped: func(t *testing.T, w *testkit.World, _ string) {
+			wantFiles(t, w.Git, trackedFiles)
+			if len(w.Saved(w.Git)) > 0 { // not removed yet
+				wantNotStaged(t, w.Git.Root, "AGENTS.md", "notes")
+			}
+		},
 		Check: func(t *testing.T, w *testkit.World, _ string) {
 			wantFiles(t, w.Git, trackedFiles)
 			w.WantSaved(w.Git, map[string]string{})
@@ -363,4 +387,214 @@ func TestForgetCrashEverywhere(t *testing.T) {
 			}
 		},
 	}.AtEveryStep(t)
+}
+
+// Git's folder can change its owner, for example through git worktree add.
+func TestForgetLeavesAnotherProjectHidden(t *testing.T) {
+	t.Parallel()
+	w := tracked(t)
+	testkit.Git(t, w.Git.Root, "commit", "-q", "--allow-empty", "-m", "start")
+	w.Plain.Remove("todo", ".ignore", ".aimd-restore")
+	testkit.Git(t, w.Git.Root, "worktree", "add", "-q", "--detach", w.Plain.Root)
+	before := w.Git.Snapshot()
+	r, err := forget(w, w.Plain, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Warnings) != 1 || !strings.Contains(r.Warnings[0], w.Plain.Root) {
+		t.Errorf("Warnings = %q", r.Warnings)
+	}
+	if d := testkit.Diff(before, w.Git.Snapshot()); len(d) != 0 {
+		t.Errorf("changed in the other project:\n%s", strings.Join(d, "\n"))
+	}
+	wantNotStaged(t, w.Git.Root, "AGENTS.md", "notes")
+}
+
+// Another folder takes the project's place while aimd looks at it.
+func TestForgetChecksTheFolderItOpened(t *testing.T) {
+	t.Parallel()
+	w := tracked(t)
+	other := &testkit.Folder{T: t, Root: filepath.Join(filepath.Dir(w.Git.Root), "other"), Key: "example.com~me~other"}
+	testkit.Git(t, filepath.Dir(other.Root), "init", "-q", other.Root)
+	testkit.Git(t, other.Root, "remote", "add", "origin", "https://example.com/me/other.git")
+	other.Write("private", "p")
+	w.Track(other, "private")
+	e := w.Engine()
+	engine.BeforeOpen(e, func() {
+		rename(t, w.Git.Root, w.Git.Root+"-away")
+		rename(t, other.Root, w.Git.Root)
+	})
+	r, err := e.Forget(engine.Project{Key: w.Git.Key}, true)
+	if err != nil || len(r.Warnings) != 1 {
+		t.Errorf("Forget = %q, %v, want a warning", r.Warnings, err)
+	}
+	wantNotStaged(t, w.Git.Root, "private")
+}
+
+// A repository that git cannot read is not a plain folder.
+func TestForgetWithADamagedRepository(t *testing.T) {
+	t.Parallel()
+	w := tracked(t)
+	head := filepath.Join(w.Git.Root, ".git/HEAD")
+	rename(t, head, head+"-away")
+	before := w.Git.Snapshot()
+	r, err := forget(w, w.Git, true)
+	if err != nil || len(r.Warnings) != 1 {
+		t.Errorf("Forget = %q, %v, want a warning", r.Warnings, err)
+	}
+	if d := testkit.Diff(before, w.Git.Snapshot()); len(d) != 0 {
+		t.Errorf("changed:\n%s", strings.Join(d, "\n"))
+	}
+	rename(t, head+"-away", head)
+	wantNotStaged(t, w.Git.Root, "AGENTS.md", "notes")
+}
+
+func TestForgetWarnsIfTheFolderIsGone(t *testing.T) {
+	t.Parallel()
+	w := tracked(t)
+	rename(t, w.Git.Root, w.Git.Root+"-away")
+	if r, err := forget(w, w.Git, true); err != nil || len(r.Warnings) != 1 || !strings.Contains(r.Warnings[0], w.Git.Root) {
+		t.Errorf("Forget = %q, %v, want a warning", r.Warnings, err)
+	}
+}
+
+// Removing the last project leaves nothing that a later save would push.
+func TestForgetAgainPushesTheRemoval(t *testing.T) {
+	t.Parallel()
+	w := tracked(t)
+	rename(t, w.Remote, w.Remote+"-away")
+	for _, f := range []*testkit.Folder{w.Git, w.Plain} {
+		if r, err := forget(w, f, true); err != nil || r.Push != history.Offline {
+			t.Fatalf("Forget = %v, %v", r.Push, err)
+		}
+	}
+	rename(t, w.Remote+"-away", w.Remote)
+	if r, err := forget(w, w.Plain, true); err != nil || r.Push != history.Pushed {
+		t.Errorf("Forget = %v, %v, want it pushed", r.Push, err)
+	}
+	if got := testkit.BranchFiles(t, w.Remote, w.Plain.Key); len(got) != 0 {
+		t.Errorf("the remote still has %q", got)
+	}
+	if _, err := forget(w, w.Plain, true); !errors.Is(err, engine.ErrNotTracked) {
+		t.Errorf("Forget = %v, want ErrNotTracked", err)
+	}
+}
+
+// A save by another aimd, during Status, must not make an edit look saved.
+func TestStatusDuringASave(t *testing.T) {
+	t.Parallel()
+	w := tracked(t)
+	rename(t, w.Remote, w.Remote+"-away")
+	w.Git.Write("notes/a", "first")
+	w.Save(w.Git)
+	rename(t, w.Remote+"-away", w.Remote)
+	w.Git.Write("notes/a", "second")
+	e := w.Engine()
+	saved := false
+	e.Step = func(name string) error {
+		if name == "read" && !saved {
+			saved = true
+			w.Save(w.Git)
+			w.Git.Write("notes/a", "first")
+		}
+		return nil
+	}
+	st, err := e.Status(w.Project(e, w.Git))
+	if err != nil || !saved {
+		t.Fatalf("Status = %v, saved = %v", err, saved)
+	}
+	if !slices.Equal(st.Changed, []string{"notes/a"}) || st.Unpushed != 0 {
+		t.Errorf("Changed = %q, Unpushed = %d", st.Changed, st.Unpushed)
+	}
+
+	// Saves that never end are reported.
+	n := 0
+	e.Step = func(name string) error {
+		if name == "read" {
+			n++
+			w.Plain.Write("todo/x", fmt.Sprint("x ", n))
+			w.Save(w.Plain)
+		}
+		return nil
+	}
+	if st, err = e.Status(w.Project(e, w.Git)); err != nil || st.Clean() || len(st.Warnings) != 1 {
+		t.Errorf("Status = %+v, %v, want a warning", st, err)
+	}
+}
+
+// The watcher reads the list of projects while its engine saves.
+func TestProjectsWhileSaving(t *testing.T) {
+	t.Parallel()
+	w := tracked(t)
+	e := w.Engine()
+	p := w.Project(e, w.Git)
+	var all sync.WaitGroup
+	for i := range 3 {
+		w.Git.Write("notes/a", fmt.Sprint("a ", i))
+		all.Go(func() {
+			if _, err := e.Projects(); err != nil {
+				t.Error(err)
+			}
+		})
+		all.Go(func() {
+			if _, err := e.Status(p); err != nil {
+				t.Error(err)
+			}
+		})
+		if _, err := e.Save(p, "save"); err != nil {
+			t.Error(err)
+		}
+	}
+	all.Wait()
+}
+
+func TestProjectsNoticeAnotherFolder(t *testing.T) {
+	t.Parallel()
+	w := tracked(t)
+	rename(t, w.Plain.Root, w.Plain.Root+"-away")
+	if err := os.Mkdir(w.Plain.Root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	known, err := w.Engine().Projects()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range known {
+		if got := errors.Is(k.Problem, engine.ErrMoved); got != (k.Key == w.Plain.Key) {
+			t.Errorf("%s: Problem = %v", k.Key, k.Problem)
+		}
+	}
+}
+
+// The trees of another branch can be missing in a partial clone. Git would fetch them.
+func TestStatusInAPartialClone(t *testing.T) {
+	t.Parallel()
+	w := tracked(t)
+	up := filepath.Join(t.TempDir(), "up.git")
+	testkit.Git(t, w.Git.Root, "commit", "-q", "--allow-empty", "-m", "start")
+	testkit.Git(t, w.Git.Root, "clone", "-q", "--bare", w.Git.Root, up)
+	testkit.Git(t, up, "config", "uploadpack.allowFilter", "true")
+	work := filepath.Join(t.TempDir(), "work")
+	testkit.Git(t, up, "clone", "-q", up, work)
+	if err := os.WriteFile(filepath.Join(work, "AGENTS.md"), []byte("public"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g := func(args ...string) { testkit.Git(t, work, args...) }
+	g("checkout", "-q", "-b", "other")
+	g("add", "AGENTS.md")
+	g("commit", "-q", "-m", "public")
+	g("push", "-q", "origin", "other")
+	g = func(args ...string) { testkit.Git(t, w.Git.Root, args...) }
+	g("remote", "add", "up", "file://"+up)
+	g("config", "remote.up.promisor", "true")
+	g("config", "remote.up.partialclonefilter", "tree:0")
+	g("fetch", "-q", "--filter=tree:0", "up")
+	before := everything(t, w.Git.Root)
+	st := status(t, w, w.Git)
+	if d := testkit.Diff(before, everything(t, w.Git.Root)); len(d) != 0 {
+		t.Errorf("changed:\n%s", strings.Join(d, "\n"))
+	}
+	if len(st.Warnings) != 1 || !strings.Contains(st.Warnings[0], "up/other") {
+		t.Errorf("Warnings = %q, want one about the branch", st.Warnings)
+	}
 }

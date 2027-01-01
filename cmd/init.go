@@ -4,9 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
-	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -33,11 +31,7 @@ one with --machine.`,
 				address = args[0]
 			} else {
 				a.prompt("Address of your private Git repository: ")
-				line, err := a.in.ReadString('\n')
-				if err != nil && line == "" {
-					return errors.New("no address given; run `aimd init <url>`")
-				}
-				address = strings.TrimSpace(line)
+				address, _ = a.typed()
 			}
 			if address == "" {
 				return errors.New("no address given; run `aimd init <url>`")
@@ -50,7 +44,7 @@ one with --machine.`,
 func (a *app) setUp(address string) error {
 	// Commands run in any folder, so the address must mean the same everywhere.
 	if _, err := os.Stat(address); err == nil {
-		if address, err = filepath.Abs(address); err != nil {
+		if address, err = home.Abs(address); err != nil {
 			return fmt.Errorf("finding the repository: %w", err)
 		}
 	}
@@ -58,17 +52,18 @@ func (a *app) setUp(address string) error {
 	if err != nil && !errors.Is(err, home.ErrNoConfig) {
 		return fmt.Errorf("reading the present setup: %w", err)
 	}
+	// What aimd knows about the files of this machine, such as the answers about
+	// secrets, is in its folder, and is about one private repository.
+	if old != nil && old.Remote != address {
+		return a.otherRepository(redact.URL(old.Remote))
+	}
 	if a.dryRun {
 		a.ok("Would set up aimd in %s with %s", a.home, redact.URL(address))
 		return a.dry()
 	}
 	s, err := history.Init(a.store, address)
 	if errors.Is(err, history.ErrOtherAddress) {
-		now := "another repository"
-		if old != nil {
-			now = redact.URL(old.Remote)
-		}
-		return fmt.Errorf("aimd already uses %s, with its store in %s; to start with another one, move %s away first", now, a.store, a.home)
+		return a.otherRepository("another repository")
 	}
 	if err != nil {
 		return fmt.Errorf("setting up the private store: %w", err)
@@ -88,6 +83,10 @@ func (a *app) setUp(address string) error {
 	a.info("private repository: %s", redact.URL(address))
 	a.info("this machine: %s", a.machine)
 	return a.next(&engine.Engine{Home: a.home, Store: s})
+}
+
+func (a *app) otherRepository(now string) error {
+	return fmt.Errorf("aimd already uses %s, with its store in %s; to start with another one, move %s away first, or set AIMD_HOME to another folder to have both", now, a.store, a.home)
 }
 
 // next says how to go on after init.

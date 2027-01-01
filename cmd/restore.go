@@ -57,7 +57,7 @@ func (a *app) restore(e *engine.Engine, args []string, version string) error {
 		a.notTracked(p)
 		return nil
 	}
-	a.restored(r, len(args) > 0)
+	a.restored(r, len(args) > 0, err != nil)
 	if err != nil {
 		return err //nolint:wrapcheck // says what to do
 	}
@@ -70,11 +70,12 @@ func (a *app) restore(e *engine.Engine, args []string, version string) error {
 	return nil
 }
 
-func (a *app) restored(r engine.RestoreReport, asked bool) {
+func (a *app) restored(r engine.RestoreReport, asked, failed bool) {
 	if r.Backup != "" {
 		a.ok("Saved your current version first (%s)", short(r.Backup))
 	}
 	word := map[bool]string{true: "Would restore", false: "Restored"}[a.dryRun]
+	not := map[bool]string{true: "would not be", false: "was not"}[a.dryRun]
 	const most = 10
 	switch {
 	case len(r.Restored) > most && !a.verbose:
@@ -84,7 +85,7 @@ func (a *app) restored(r engine.RestoreReport, asked bool) {
 			a.ok("%s %s from %s", word, p, ago(r.When))
 		}
 	}
-	if len(r.Restored)+len(r.Unsaved)+len(r.InGit) == 0 && r.Source != "" {
+	if len(r.Restored)+len(r.Unsaved)+len(r.InGit) == 0 && r.Source != "" && !failed {
 		if asked {
 			a.ok("Nothing to restore: the files are the same as in that version")
 		} else {
@@ -96,10 +97,10 @@ func (a *app) restored(r engine.RestoreReport, asked bool) {
 		if r.Unsaved[p] == capture.LikelySecret {
 			why += ". Run it in a terminal to decide"
 		}
-		a.warn("%s was not replaced, because its present content is not saved: %s", p, why)
+		a.warn("%s "+not+" replaced, because its present content is not saved: %s", p, why)
 	}
 	for _, p := range r.InGit {
-		a.warn("%s was not restored: it is in this project's Git, which would show your private version", p)
+		a.warn("%s "+not+" restored: it is in this project's Git, which would show your private version", p)
 	}
 	for _, p := range slices.Sorted(maps.Keys(r.Late)) {
 		a.warn("An edit to %s came in during the restore. It is kept in %s", p, r.Late[p])

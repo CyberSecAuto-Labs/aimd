@@ -6,3 +6,4 @@ restore-version app notes/a 1
 save app - 0
 delete app notes/a 0
 missing app - 0
+want app notes/a 1

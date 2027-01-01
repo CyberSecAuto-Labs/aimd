@@ -171,7 +171,7 @@ func secondCopy(place home.Place) error {
 // of path is kept as a name, unless follow is set and it leads to the root of a
 // repository.
 func resolve(path string, follow bool) (dir, rest string, err error) {
-	full, err := filepath.Abs(path)
+	full, err := home.Abs(path)
 	if err != nil {
 		return "", "", fmt.Errorf("finding %s: %w", path, err)
 	}

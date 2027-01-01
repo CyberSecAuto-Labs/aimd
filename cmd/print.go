@@ -120,22 +120,31 @@ func shown(t history.Tracked) string {
 // saved prints what a save did.
 func (a *app) saved(r engine.Report) {
 	what := changes(r.Result.Changed, r.Result.New, r.Result.Deleted)
+	all := everything(len(r.Result.Held) + len(r.Result.Skipped) + len(r.Kept))
 	switch {
 	case a.dryRun && what != "":
 		a.ok("Would save %s", what)
 	case a.dryRun:
-		a.ok("There is nothing to save")
+		a.ok("%s is saved already", all)
 	case what != "":
 		a.ok("Saved %s", what)
 	case r.Made:
 		a.ok("Saved")
 	case r.Push == history.Pushed:
-		a.ok("Everything was saved already, but not pushed")
+		a.ok("%s was saved already, but not pushed", all)
 	case r.Push == history.NothingToPush:
-		a.ok("Everything was saved already")
+		a.ok("%s was saved already", all)
 	default:
-		a.ok("Everything is saved")
+		a.ok("%s is saved", all)
 	}
+}
+
+// everything starts a sentence, which must not hide that n files are not saved.
+func everything(n int) string {
+	if n > 0 {
+		return "Everything else"
+	}
+	return "Everything"
 }
 
 // pushed prints what became of a push.
@@ -161,7 +170,7 @@ func (a *app) attention(r engine.Report) {
 	}
 	n := 0
 	for _, why := range r.Result.Skipped {
-		if why != capture.Refused { // that was the user's own choice
+		if why != capture.Refused || !r.Made { // the user's own choice is no news
 			n++
 		}
 	}

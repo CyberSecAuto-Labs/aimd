@@ -99,14 +99,18 @@ const shareVar = "AIMD_TEST_SHARE"
 // shareOut runs the current test in n processes, which together do all steps.
 func shareOut(t *testing.T, n, steps int) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	// A little before go test gives up, so that there is time to show what happened.
+	ctx, cancel := context.Background(), func() {}
+	if end, ok := t.Deadline(); ok {
+		ctx, cancel = context.WithDeadline(ctx, end.Add(-time.Until(end)/20))
+	}
 	defer cancel()
 	out := make([]string, n)
 	failed := make([]error, n)
 	var all sync.WaitGroup
 	for i := range n {
 		all.Go(func() {
-			c := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
+			c := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v", "-test.timeout=0")
 			c.Env = append(os.Environ(), fmt.Sprintf("%s=%d/%d", shareVar, i, n))
 			b, err := c.CombinedOutput()
 			out[i], failed[i] = string(b), err

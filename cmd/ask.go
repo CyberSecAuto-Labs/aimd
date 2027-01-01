@@ -40,16 +40,25 @@ func (a *app) confirm(question string) (yes, answered bool) {
 		return false, false
 	}
 	a.prompt(question + " [y/N] ")
-	line, err := a.in.ReadString('\n')
-	if err != nil && line == "" {
-		_, _ = fmt.Fprintln(a.Out)
+	line, ok := a.typed()
+	if !ok {
 		return false, false
 	}
-	switch strings.ToLower(strings.TrimSpace(line)) {
+	switch strings.ToLower(line) {
 	case "y", "yes":
 		return true, true
 	}
 	return false, true
+}
+
+// typed reads one line. A line that was not finished with Enter is no answer.
+func (a *app) typed() (string, bool) {
+	line, err := a.in.ReadString('\n')
+	if err != nil {
+		_, _ = fmt.Fprintln(a.Out)
+		return "", false
+	}
+	return strings.TrimSpace(line), true
 }
 
 // mustConfirm is confirm for a command that does nothing without a yes.

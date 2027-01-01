@@ -38,14 +38,13 @@ save.`,
 			st, err := e.Status(p)
 			if errors.Is(err, engine.ErrNotTracked) {
 				a.notTracked(p)
-				return nil
+				return a.storeStatus(e)
 			}
 			if err != nil {
 				return err //nolint:wrapcheck // says what to do
 			}
 			a.status(p.Name, st)
-			a.storeStatus(st)
-			return nil
+			return a.storeStatus(e)
 		},
 	}
 	c.Flags().BoolVar(&all, "all", false, "Show every project in one line each, or in full with -v")
@@ -59,15 +58,12 @@ func (a *app) statusAll(e *engine.Engine) error {
 	}
 	if len(known) == 0 {
 		a.plain("No project is tracked yet. Run `aimd track <path>` in one to start.")
-		return nil
+		return a.storeStatus(e)
 	}
-	var last engine.Status
 	for _, k := range known {
 		st, err := engine.Status{}, k.Problem
 		if err == nil {
-			if st, err = e.Status(k.Project); err == nil {
-				last = st
-			}
+			st, err = e.Status(k.Project)
 		}
 		switch what := summary(st); {
 		case err != nil && k.Root == "":
@@ -83,8 +79,7 @@ func (a *app) statusAll(e *engine.Engine) error {
 			a.change("%s: %s", k.Name, what)
 		}
 	}
-	a.storeStatus(last)
-	return nil
+	return a.storeStatus(e)
 }
 
 // summary says in a few words what is not as it should be in one project.
@@ -137,17 +132,22 @@ func (a *app) status(name string, st engine.Status) {
 		a.warn("%s", w)
 	}
 	if len(st.Changed)+len(st.New)+len(st.Deleted)+len(st.Held) == 0 && st.Unpushed == 0 && !st.UnknownSaves {
-		a.ok("Everything is saved and pushed")
+		a.ok("%s is saved and pushed", everything(len(st.Skipped)+len(st.Leftovers)))
 	}
 }
 
-// storeStatus prints what is the same for all projects.
-func (a *app) storeStatus(st engine.Status) {
-	if st.UnknownSaves {
+// storeStatus prints what is the same for all projects, and can be so without any.
+func (a *app) storeStatus(e *engine.Engine) error {
+	unpushed, unknown, err := e.Store.Pending()
+	if err != nil {
+		return fmt.Errorf("comparing with your private repository: %w", err)
+	}
+	if unknown {
 		a.warn("Your private store has saves this machine doesn't know. Run `aimd save` in a terminal to decide")
 	}
-	if st.Unpushed > 0 {
-		is := map[bool]string{true: "is", false: "are"}[st.Unpushed == 1]
-		a.warn("%s %s not pushed yet. The next save pushes everything", count(st.Unpushed, "save"), is)
+	if unpushed > 0 {
+		is := map[bool]string{true: "is", false: "are"}[unpushed == 1]
+		a.warn("%s %s not pushed yet. The next save pushes everything", count(unpushed, "save"), is)
 	}
+	return nil
 }

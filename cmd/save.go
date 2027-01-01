@@ -48,12 +48,38 @@ func (a *app) saveHere(e *engine.Engine) error {
 	r, err := e.Save(p, "save")
 	if errors.Is(err, engine.ErrNotTracked) {
 		a.notTracked(p)
-		return nil
+		return a.publish(e)
 	}
 	if err != nil {
+		a.partly(r)
 		return err //nolint:wrapcheck // says what to do
 	}
 	return a.finish(e, r)
+}
+
+// publish pushes what an earlier command left, such as the removal of the last
+// project. Saving any project does that too.
+func (a *app) publish(e *engine.Engine) error {
+	r, err := e.Publish()
+	if err != nil {
+		return err //nolint:wrapcheck // says what to do
+	}
+	if r.Push == history.UnknownSaves {
+		return a.unknownSaves(e)
+	}
+	a.pushed(r.Push, r.PushProblem)
+	return nil
+}
+
+// partly prints what a command did before it failed.
+func (a *app) partly(r engine.Report) {
+	if r.Made {
+		a.saved(r)
+	}
+	if r.Shown {
+		a.warn("Git can see files that were hidden before. Check `git status` before `git add .`")
+	}
+	a.attention(r)
 }
 
 func (a *app) saveAll(e *engine.Engine) error {
@@ -64,7 +90,7 @@ func (a *app) saveAll(e *engine.Engine) error {
 	known = slices.DeleteFunc(known, func(k engine.Known) bool { return k.Root == "" })
 	if len(known) == 0 {
 		a.plain("No project is tracked on this machine yet. Run `aimd track <path>` in one to start.")
-		return nil
+		return a.publish(e)
 	}
 	failed := 0
 	for i, k := range known {
@@ -77,11 +103,18 @@ func (a *app) saveAll(e *engine.Engine) error {
 			var r engine.Report
 			if r, err = e.Save(k.Project, "save"); err == nil {
 				err = a.finish(e, r)
+			} else {
+				a.partly(r)
 			}
 		}
 		if err != nil {
 			a.bad("%v", err)
 			failed++
+		}
+	}
+	if failed == len(known) {
+		if err := a.publish(e); err != nil {
+			a.bad("%v", err)
 		}
 	}
 	if failed > 0 {
@@ -100,7 +133,6 @@ func (a *app) finish(e *engine.Engine, r engine.Report) error {
 	} else {
 		a.pushed(r.Push, r.PushProblem)
 	}
-	r.InGit = nil // said when it was tracked, and status shows it
 	a.attention(r)
 	if a.dryRun {
 		return a.dry()
@@ -111,12 +143,12 @@ func (a *app) finish(e *engine.Engine, r engine.Report) error {
 // unknownSaves asks whether to go on with this machine's files. Until then, nothing
 // is pushed.
 func (a *app) unknownSaves(e *engine.Engine) error {
-	differ, err := e.Store.Differing()
+	told, err := e.Elsewhere()
 	if err != nil {
-		return fmt.Errorf("saved, but comparing with your private repository failed: %w", err)
+		return err //nolint:wrapcheck // says what to do
 	}
 	where := ""
-	if names := a.names(e, differ); len(names) > 0 {
+	if names := a.names(e, told.Keys); len(names) > 0 {
 		where = ", in: " + list(names)
 	}
 	a.warn("Not pushed: your private store has saves this machine doesn't know%s", where)
@@ -127,7 +159,7 @@ func (a *app) unknownSaves(e *engine.Engine) error {
 	if !yes {
 		return nil
 	}
-	r, err := e.KeepMine(differ)
+	r, err := e.KeepMine(told)
 	if err != nil {
 		return err //nolint:wrapcheck // says what to do
 	}

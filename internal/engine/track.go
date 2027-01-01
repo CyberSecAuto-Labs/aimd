@@ -3,7 +3,9 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -43,9 +45,11 @@ func (e *Engine) Track(paths []string) (Report, error) {
 	}
 	r, err := s.save(info, "track", false)
 	if err == nil && s.p.Git {
-		if r.OnBranches, err = hide.OnOtherBranches(s.p.Root, info.Tracked); err != nil {
+		var unread []string
+		if r.OnBranches, unread, err = hide.OnOtherBranches(s.p.Root, info.Tracked); err != nil {
 			err = fmt.Errorf("saved, but looking at the project's other branches failed: %w", err)
 		}
+		r.Warnings = append(r.Warnings, unreadBranches(unread)...)
 	}
 	return r, err
 }
@@ -152,8 +156,30 @@ func (e *Engine) Untrack(given string) (Report, error) {
 		info.Except = append(info.Except, rel)
 	}
 	r, err := s.save(info, "untrack", true)
-	r.StillHidden = inFolder && s.p.Git
-	return r, err
+	if err != nil || !inFolder || !s.p.Git {
+		return r, err
+	}
+	if r.StillHidden, err = s.staysHidden(rel); err != nil {
+		return r, fmt.Errorf("saved, but checking what git sees failed: %w", err)
+	}
+	return r, nil
+}
+
+// staysHidden asks git about a path that is not tracked any more, but inside a tracked
+// folder. A rule in the project can show it all the same.
+func (s *session) staysHidden(rel string) (bool, error) {
+	path := []history.Tracked{{Path: rel, Dir: !isFile(filepath.Join(s.p.Root, rel))}}
+	visible, err := hide.Check(s.p.Root, hide.Probes(path))
+	if err != nil || len(visible) > 0 {
+		return false, err //nolint:wrapcheck // the caller says what this was about
+	}
+	known, err := hide.InProjectGit(s.p.Root, path)
+	return len(known) == 0, err //nolint:wrapcheck // the caller says what this was about
+}
+
+func isFile(path string) bool {
+	fi, err := os.Lstat(path)
+	return err != nil || !fi.IsDir()
 }
 
 // finishUntrack reports that a path is not tracked. An earlier try may have been

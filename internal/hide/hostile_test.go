@@ -362,7 +362,7 @@ func TestOtherBranchesThatWouldReplaceFiles(t *testing.T) {
 		testkit.Git(t, r.root, "switch", "-q", "main")
 		r.write(c.tracked, "private")
 		r.apply(rulesFor(c.tracked))
-		got, err := hide.OnOtherBranches(r.root, files(c.tracked, "unrelated", "d/other"))
+		got, _, err := hide.OnOtherBranches(r.root, files(c.tracked, "unrelated", "d/other"))
 		if err != nil || len(got) != 1 || !slices.Equal(got[c.tracked], []string{"other"}) {
 			t.Errorf("%+v: OnOtherBranches = %q, %v", c, got, err)
 		}

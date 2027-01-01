@@ -3,6 +3,7 @@ package cmd_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io/fs"
 	"os"
@@ -93,7 +94,7 @@ func wantText(t *testing.T, got string, parts ...string) {
 	}
 }
 
-// everything describes all files below the folders, with their times.
+// everything describes all files below the folders, with their times and contents.
 func everything(t *testing.T, dirs ...string) map[string]string {
 	t.Helper()
 	found := map[string]string{}
@@ -106,7 +107,20 @@ func everything(t *testing.T, dirs ...string) map[string]string {
 			if err != nil {
 				return err //nolint:wrapcheck // a test
 			}
-			found[p] = fmt.Sprint(fi.Mode(), fi.Size(), fi.ModTime().UnixNano())
+			what := ""
+			switch {
+			case fi.Mode().IsRegular():
+				b, err := os.ReadFile(p) //nolint:gosec // a test
+				if err != nil {
+					return err //nolint:wrapcheck // a test
+				}
+				what = fmt.Sprintf("%x", sha256.Sum256(b))
+			case fi.Mode()&fs.ModeSymlink != 0:
+				if what, err = os.Readlink(p); err != nil {
+					return err //nolint:wrapcheck // a test
+				}
+			}
+			found[p] = fmt.Sprint(fi.Mode(), fi.Size(), fi.ModTime().UnixNano(), what)
 			return nil
 		})
 		if err != nil {

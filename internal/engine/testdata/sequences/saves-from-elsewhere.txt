@@ -1,0 +1,10 @@
+# The remote has a save this machine does not know. Nothing is pushed over it until
+# somebody says so, and it stays in the history.
+elsewhere app - 0
+edit plain todo/x 0
+save plain - 0
+elsewhere app - 0
+keep app - 0
+save plain - 0
+keep app - 0
+save plain - 0

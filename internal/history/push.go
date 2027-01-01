@@ -75,13 +75,15 @@ func (s *Store) Push(id CommitID) (PushState, error) {
 			return UnknownSaves, nil
 		}
 	}
-	return s.send(head, false)
+	return s.send(head, nil)
 }
 
-func (s *Store) send(id CommitID, force bool) (PushState, error) {
+// send pushes id. With instead, it replaces that commit on the remote, or an empty
+// remote if that is "", and is rejected if the remote has another one by now.
+func (s *Store) send(id CommitID, instead *CommitID) (PushState, error) {
 	args := []string{"push", "--porcelain"}
-	if force {
-		args = append(args, "--force")
+	if instead != nil {
+		args = append(args, "--force-with-lease="+mainRef+":"+string(*instead))
 	}
 	out, err := s.network(append(args, "--", s.address, string(id)+":"+mainRef)...)
 	if err != nil {
@@ -203,19 +205,45 @@ func (s *Store) KeepMine(machine string) (CommitID, error) {
 	return id, nil
 }
 
+// Tips returns the last save here and the one on the remote, as of the last fetch.
+func (s *Store) Tips() (here, there CommitID, err error) {
+	if here, err = s.Head(); err != nil {
+		return "", "", err
+	}
+	there, err = s.remoteTip()
+	return here, there, err
+}
+
+// Refresh asks the remote for its saves. It returns an error if it cannot be reached,
+// or if an old aimd uses it.
+func (s *Store) Refresh() error {
+	if err := errors.Join(s.checkAddress(), s.fetch()); err != nil {
+		return err
+	}
+	tip, err := s.remoteTip()
+	if err != nil {
+		return err
+	}
+	return s.refuseOld(tip)
+}
+
 // Reachable returns an error if the remote cannot be read.
 func (s *Store) Reachable() error {
 	_, err := s.network("ls-remote", "--heads", "--", s.address)
 	return err
 }
 
-// Wipe replaces everything saved, on the remote and here, with one empty save.
+// Wipe replaces everything on the main branch, on the remote and here, with one empty
+// save. It covers what Tips returns: if the remote has changed since, it is left alone.
 func (s *Store) Wipe(machine string) error {
 	if err := s.checkAddress(); err != nil {
 		return err
 	}
-	head, err := s.Head()
+	head, tip, err := s.Tips()
 	if err != nil {
+		return err
+	}
+	if err := s.refuseOld(tip); err != nil {
 		return err
 	}
 	out, err := s.git("mktree")
@@ -226,7 +254,7 @@ func (s *Store) Wipe(machine string) error {
 	if err != nil {
 		return err
 	}
-	state, err := s.send(id, true)
+	state, err := s.send(id, &tip)
 	if err != nil {
 		return err
 	}
