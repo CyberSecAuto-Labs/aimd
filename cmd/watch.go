@@ -144,7 +144,7 @@ func (a *app) watchSave(l *watchLog, key string) error {
 	push := ""
 	switch r.Push {
 	case history.Offline, history.Rejected:
-		push = "saves stay on this machine for now: " + r.PushProblem
+		push = "saves stay on this machine for now: " + oneLine(r.PushProblem)
 	case history.UnknownSaves:
 		push = "not pushed: your private store has saves this machine doesn't know. Run `aimd save` in a terminal to decide"
 	case history.Pushed, history.NothingToPush, history.NotPushed:

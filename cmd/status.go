@@ -37,7 +37,7 @@ save.`,
 			}
 			st, err := e.Status(p)
 			if errors.Is(err, engine.ErrNotTracked) {
-				a.notTracked(p)
+				a.notTracked(p.Name)
 				return a.storeStatus(e)
 			}
 			if err != nil {
@@ -103,9 +103,12 @@ func (a *app) status(name string, st engine.Status) {
 	for _, t := range st.Tracked {
 		tracked = append(tracked, shown(t))
 	}
-	if a.verbose {
+	switch {
+	case len(tracked) == 0:
+		a.notTracked(name)
+	case a.verbose:
 		a.plain("%s: %s", name, strings.Join(tracked, ", "))
-	} else {
+	default:
 		a.plain("%s: %s", name, list(tracked))
 	}
 	for _, p := range st.Changed {
@@ -131,7 +134,7 @@ func (a *app) status(name string, st engine.Status) {
 	for _, w := range st.Warnings {
 		a.warn("%s", w)
 	}
-	if len(st.Changed)+len(st.New)+len(st.Deleted)+len(st.Held) == 0 && st.Unpushed == 0 && !st.UnknownSaves {
+	if len(tracked) > 0 && len(st.Changed)+len(st.New)+len(st.Deleted)+len(st.Held) == 0 && st.Unpushed == 0 && !st.UnknownSaves {
 		a.ok("%s is saved and pushed", everything(len(st.Skipped)+len(st.Leftovers)))
 	}
 }
