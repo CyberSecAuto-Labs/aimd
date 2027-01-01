@@ -84,7 +84,7 @@ homebrew_casks:
       your private store, to the Trash. Saves that were not pushed are only there.
       Homebrew cannot reach into project folders. So before uninstalling:
 
-        1. Stop `aimd watch`, and run `aimd relocate` in projects you have moved.
+        1. Run `aimd service stop`, and `aimd relocate` in projects you have moved.
         2. Run `aimd save --all`, and check with `aimd status --all` that all is pushed.
         3. Run `aimd reset`. It takes aimd's lines out of .git/info/exclude and .ignore
            in every project on this machine. Your files stay where they are.
