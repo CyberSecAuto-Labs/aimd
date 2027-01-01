@@ -166,6 +166,7 @@ func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 // attention prints what a save could not do as usual.
 func (a *app) attention(r engine.Report) {
 	a.visible(r.Visible, r.InGit)
+	a.exposed(r.Exposed)
 	a.held(r.Result.Held)
 	a.kept(r.Kept)
 	for _, w := range r.Warnings {
@@ -190,6 +191,15 @@ func (a *app) visible(visible, inGit []string) {
 		a.warn("%s can be seen by Git, because a rule in this project's .gitignore shows it", p)
 	}
 }
+
+func (a *app) exposed(dirs []string) {
+	for _, d := range dirs {
+		a.warn("%s/ %s", d, exposedText)
+	}
+}
+
+// exposedText follows the name of a folder.
+const exposedText = "has become a Git repository of its own, and that one can see private files in it. List them in its .git/info/exclude, or remove its .git folder"
 
 func (a *app) held(held map[string]capture.Reason) {
 	var gone []string

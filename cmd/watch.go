@@ -229,6 +229,11 @@ func (l *watchLog) attention(p engine.Project, r engine.Report) {
 		}
 		l.note(p.Key, p.Name, about, text)
 	}
+	exposed := ""
+	if len(r.Exposed) > 0 {
+		exposed = list(r.Exposed) + " " + exposedText
+	}
+	l.note(p.Key, p.Name, "exposed", exposed)
 	l.note(p.Key, p.Name, "warnings", strings.Join(r.Warnings, "; "))
 	var kept []string
 	for _, k := range r.Kept {
@@ -251,7 +256,7 @@ func (l *watchLog) fileAlerts(p engine.Project, r engine.Report) {
 	}
 	need := map[bool]string{true: "needs", false: "need"}[len(ask) == 1]
 	l.alerts.about("held "+p.Key, fmt.Sprintf("%s: %s %s an answer. Run `aimd save` there", p.Name, files(len(ask)), need), ask...)
-	l.alerts.about("seen "+p.Key, p.Name+": Git can see a private file. Run `aimd status` there", slices.Concat(r.Visible, r.InGit)...)
+	l.alerts.about("seen "+p.Key, p.Name+": Git can see a private file. Run `aimd status` there", slices.Concat(r.Visible, r.InGit, r.Exposed)...)
 }
 
 // pushAlerts shows that saves stay on this machine. Being offline is normal, unless it

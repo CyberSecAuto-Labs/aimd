@@ -91,7 +91,7 @@ func summary(st engine.Status) string {
 	if n := len(st.Held) + len(st.Skipped); n > 0 {
 		parts = append(parts, fmt.Sprintf("%d not saved", n))
 	}
-	if n := len(st.InGit) + len(st.Visible) + len(st.OtherBranches) + len(st.Leftovers) + len(st.Warnings); n > 0 {
+	if n := len(st.InGit) + len(st.Visible) + len(st.Exposed) + len(st.OtherBranches) + len(st.Leftovers) + len(st.Warnings); n > 0 {
 		parts = append(parts, count(n, "warning"))
 	}
 	return strings.Join(parts, ", ")
@@ -129,6 +129,7 @@ func (a *app) status(name string, st engine.Status) {
 		}
 	}
 	a.visible(st.Visible, st.InGit)
+	a.exposed(st.Exposed)
 	a.otherBranches(st.OtherBranches)
 	a.kept(st.Leftovers)
 	for _, w := range st.Warnings {
