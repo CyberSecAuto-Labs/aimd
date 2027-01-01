@@ -282,12 +282,12 @@ func TestReturningFolderIsWatched(t *testing.T) {
 				leave(f)
 				f.wait(app, 2)
 			}
-			f.calm(app)
+			f.settle()
 			for range 2 { // as it comes back, and once it is there
 				n := f.count(app)
 				f.write(file)
 				f.wait(app, n+1)
-				f.calm(app)
+				f.settle()
 			}
 		})
 	}
@@ -344,8 +344,18 @@ func (f *watched) sweep() {
 	n := f.count(app)
 	f.ticks <- time.Now()
 	f.wait(app, n+1)
-	for before := n; before != f.count(app); time.Sleep(300 * time.Millisecond) {
-		before = f.count(app)
+	f.settle()
+}
+
+// settle waits until nothing is saved any more. On a busy computer, the news about one
+// change can come in parts, and lead to more than one save.
+func (f *watched) settle() {
+	f.t.Helper()
+	end := time.Now().Add(10 * time.Second)
+	for before := -1; before != f.count(app); time.Sleep(300 * time.Millisecond) {
+		if before = f.count(app); time.Now().After(end) {
+			f.t.Fatalf("%s is saved again and again: %d times", app, before)
+		}
 	}
 }
 
