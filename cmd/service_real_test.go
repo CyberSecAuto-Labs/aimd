@@ -75,6 +75,10 @@ func TestRealService(t *testing.T) {
 		t.Helper()
 		for start := time.Now(); !done(); time.Sleep(200 * time.Millisecond) {
 			if time.Since(start) > limit {
+				if st, err := s.State(); err == nil && st.PID != 0 {
+					_ = syscall.Kill(st.PID, syscall.SIGQUIT) // it writes down what it was doing
+					time.Sleep(time.Second)
+				}
 				t.Fatalf("no %s after %v; log:\n%s", what, limit, serviceLog(s))
 			}
 		}
@@ -143,8 +147,8 @@ func TestRealService(t *testing.T) {
 func serviceLog(s *service.Service) string {
 	if s.LogPath() != "" {
 		b, _ := os.ReadFile(s.LogPath())
-		return string(b[max(0, len(b)-4000):])
+		return string(b[max(0, len(b)-20000):])
 	}
-	b, _ := exec.Command("journalctl", "--user", "-u", s.Name(), "-n", "40", "--no-pager").CombinedOutput()
+	b, _ := exec.Command("journalctl", "--user", "-u", s.Name(), "-n", "300", "--no-pager").CombinedOutput()
 	return string(b)
 }
