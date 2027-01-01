@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -58,6 +59,9 @@ type Watcher struct {
 	// Used by Run only.
 	targets []Target
 	folders map[string]fs.FileInfo // the watched folders, and which ones they were
+	gone    map[string]bool        // folders that were watched until they went away
+	unknown error                  // why the list of projects could not be read last time
+	missed  bool                   // a folder could not be watched
 }
 
 // New returns a watcher that starts with Run.
@@ -75,7 +79,7 @@ func New(cfg Config) (*Watcher, error) {
 	if err != nil {
 		return nil, fmt.Errorf("watching folders: %w", err)
 	}
-	w := &Watcher{cfg: cfg, fs: notify, todo: newTodo(), folders: map[string]fs.FileInfo{}}
+	w := &Watcher{cfg: cfg, fs: notify, todo: newTodo(), folders: map[string]fs.FileInfo{}, gone: map[string]bool{}}
 	w.wait = NewDebouncer(cfg.Quiet, cfg.Longest, w.todo.add)
 	return w, nil
 }
@@ -146,10 +150,21 @@ func (w *Watcher) run(ctx context.Context) error {
 			late = nil
 		}
 	}
+	if w.unknown != nil {
+		w.sweep() // the last chance
+	}
 	w.todo.lastRound()
 	w.wait.Flush()
+	if w.missed {
+		for _, t := range w.targets {
+			w.todo.add(t.Key)
+		}
+	}
 	w.todo.close()
 	<-saved
+	if w.unknown != nil {
+		failed = errors.Join(failed, fmt.Errorf("reading the list of projects: %w", w.unknown))
+	}
 	return failed
 }
 
@@ -203,6 +218,7 @@ func (w *Watcher) problem(err error) {
 // moved away and made again has lost its watch.
 func (w *Watcher) renew() {
 	targets, err := w.cfg.Projects()
+	w.unknown = err
 	if err != nil {
 		w.cfg.Log("reading the list of projects: " + err.Error())
 		targets = w.targets
@@ -227,22 +243,34 @@ func (w *Watcher) reread() {
 
 // rewatch watches the folders of the known projects, and no others.
 func (w *Watcher) rewatch() {
+	w.missed = false
 	wanted := map[string]bool{}
 	for _, t := range w.targets {
 		for _, tracked := range t.Tracked {
-			dir := filepath.Join(t.Root, filepath.FromSlash(tracked.Path))
-			if !tracked.Dir {
-				if dir = filepath.Dir(dir); reachable(t.Root, dir) {
-					w.watch(dir, wanted)
-				}
-				continue
+			w.above(t.Root, tracked.Path, wanted)
+			if tracked.Dir { // after those above, so that it cannot appear unnoticed
+				w.tree(t, filepath.Join(t.Root, filepath.FromSlash(tracked.Path)), wanted)
 			}
-			w.tree(t, dir, wanted)
 		}
 	}
 	for _, dir := range slices.Collect(maps.Keys(w.folders)) {
 		if !wanted[dir] {
 			w.forget(dir)
+		}
+	}
+}
+
+// above watches the folders from root to the one that rel is in, as far as they exist.
+// They tell when the next one comes back, or goes away with all that is in it.
+func (w *Watcher) above(root, rel string, wanted map[string]bool) {
+	dir := root
+	w.watch(dir, wanted)
+	for _, name := range strings.Split(path.Dir(rel), "/") {
+		if dir = filepath.Join(dir, name); !wanted[dir] {
+			w.watch(dir, wanted)
+		}
+		if !wanted[dir] { // also if it is a symlink: a save does not follow those
+			return
 		}
 	}
 }
@@ -293,11 +321,19 @@ func (w *Watcher) watch(dir string, wanted map[string]bool) {
 		}
 		w.forget(dir)
 	}
-	if err := w.fs.Add(dir); err != nil {
+	err = w.fs.Add(dir)
+	if err == nil && w.gone[dir] {
+		// On macOS, the files of the folder that was here are still watched, instead of
+		// those with the same names now. Only this ends that.
+		err = errors.Join(w.fs.Remove(dir), w.fs.Add(dir))
+	}
+	if err != nil {
+		w.missed = true
 		w.cfg.Log(fmt.Sprintf("changes in %s are only saved every %v: %v", dir, w.cfg.Sweep, err))
 		return
 	}
 	w.folders[dir] = now
+	delete(w.gone, dir)
 }
 
 func (w *Watcher) forget(dir string) {
@@ -313,6 +349,7 @@ func (w *Watcher) event(e fsnotify.Event) {
 	if e.Has(fsnotify.Rename | fsnotify.Remove) {
 		if _, ok := w.folders[e.Name]; ok {
 			w.forget(e.Name)
+			w.gone[e.Name] = true
 			// The news may be old, and another folder there and watched by now. Its
 			// watch has just been dropped, or is of no use any more.
 			if _, err := os.Lstat(e.Name); err == nil {
@@ -320,9 +357,13 @@ func (w *Watcher) event(e fsnotify.Event) {
 			}
 		}
 	}
+	again := e.Has(fsnotify.Create | fsnotify.Rename | fsnotify.Remove)
+	if again && slices.ContainsFunc(w.targets, func(t Target) bool { return t.leadsTo(e.Name) }) {
+		w.rewatch()
+	}
 	for _, t := range w.targets {
 		inFolder, saved := t.has(e.Name)
-		if !saved {
+		if !saved && (!again || !t.leadsTo(e.Name)) {
 			continue
 		}
 		if inFolder && e.Has(fsnotify.Create) {
@@ -349,6 +390,18 @@ func (t Target) has(full string) (inFolder, saved bool) {
 		}
 	}
 	return inFolder, saved
+}
+
+// leadsTo reports whether something tracked is below full, in this project.
+func (t Target) leadsTo(full string) bool {
+	rel, err := filepath.Rel(t.Root, full)
+	if err != nil || rel == "." {
+		return false
+	}
+	rel = filepath.ToSlash(rel)
+	return slices.ContainsFunc(t.Tracked, func(tracked history.Tracked) bool {
+		return below(tracked.Path, rel) && (tracked.Dir || !below(rel, tracked.Path))
+	})
 }
 
 func below(p, dir string) bool {

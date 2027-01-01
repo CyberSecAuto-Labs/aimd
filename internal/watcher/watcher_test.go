@@ -164,6 +164,9 @@ func slicesCount(all []string, s string) (n int) {
 	return n
 }
 
+// watching returns the watched folders. That of the project is always one of them.
+func (f *watched) watching() []string { return slices.Sorted(slices.Values(f.w.fs.WatchList())) }
+
 // calm fails if the project is saved again within a while.
 func (f *watched) calm(key string) {
 	f.t.Helper()
@@ -245,6 +248,73 @@ func TestRecreatedFolderIsWatched(t *testing.T) {
 	n := f.count(app)
 	f.write("notes/a")
 	f.wait(app, n+1)
+}
+
+// Between two sweeps, a tracked folder can come back, or one that it is in.
+func TestReturningFolderIsWatched(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		tracked, gone string
+		atStart       bool
+	}{
+		{"notes/", "notes", true}, {"notes/", "notes", false},
+		{"docs/deep/notes/", "docs", true}, {"docs/deep/notes/", "docs", false}, {"docs/deep/notes/", "docs/deep", false},
+		{"docs/AGENTS.md", "docs", true}, {"docs/AGENTS.md", "docs", false},
+	} {
+		t.Run(fmt.Sprint(c), func(t *testing.T) {
+			t.Parallel()
+			leave := func(f *watched) {
+				if err := os.Rename(f.path(c.gone), f.path("away")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			file := c.tracked
+			if strings.HasSuffix(file, "/") {
+				file += "a"
+			}
+			f := watchAfter(t, func(f *watched) {
+				if f.write(file); c.atStart {
+					leave(f)
+				}
+			}, quick, never, never, c.tracked)
+			f.wait(app, 1)
+			if !c.atStart {
+				leave(f)
+				f.wait(app, 2)
+			}
+			f.calm(app)
+			for range 2 { // as it comes back, and once it is there
+				n := f.count(app)
+				f.write(file)
+				f.wait(app, n+1)
+				f.calm(app)
+			}
+		})
+	}
+}
+
+// A list that can be read again at the end is good enough.
+func TestProjectsAreReadAtTheLastMoment(t *testing.T) {
+	t.Parallel()
+	busy, saves := true, 0
+	w, err := New(Config{Quiet: quick, Longest: never, Sweep: never,
+		Projects: func() ([]Target, error) {
+			if busy {
+				busy = false
+				return nil, errors.New("busy store")
+			}
+			return []Target{target(app, t.TempDir())}, nil
+		},
+		Save: func(string) error { saves++; return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := w.Run(ctx); err != nil || saves != 1 {
+		t.Errorf("Run = %v after %d saves", err, saves)
+	}
 }
 
 // The news that a folder was moved away can come after a sweep has found the one that
@@ -348,7 +418,7 @@ func TestNewlyTrackedPathWithoutRestart(t *testing.T) {
 	f.targets = []Target{target(app, f.root, "more/")}
 	f.mu.Unlock()
 	f.sweep()
-	if watching := f.w.fs.WatchList(); !slices.Equal(watching, []string{f.path("more")}) {
+	if watching := f.watching(); !slices.Equal(watching, []string{f.root, f.path("more")}) {
 		t.Errorf("watching %q", watching)
 	}
 	n := f.count(app)
@@ -406,7 +476,7 @@ func TestDoesNotFollowLinks(t *testing.T) {
 		}
 	}
 	f.sweep()
-	if got := f.w.fs.WatchList(); len(got) != 0 {
+	if got := f.watching(); !slices.Equal(got, []string{f.root}) {
 		t.Errorf("watching %q", got)
 	}
 }
@@ -499,7 +569,7 @@ func TestSkipsWhatIsNeverSaved(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.wait(app, 6)
-	if got := f.w.fs.WatchList(); !slices.Equal(got, []string{f.path("notes")}) {
+	if got := f.watching(); !slices.Equal(got, []string{f.root, f.path("notes")}) {
 		t.Errorf("watching %q", got)
 	}
 }
@@ -576,7 +646,8 @@ func TestProjectsCannotBeRead(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	if err := w.Run(ctx); err != nil || len(logs) < 2 || !strings.Contains(logs[0], "busy store") {
+	// Nobody knows what was not saved.
+	if err := w.Run(ctx); err == nil || !strings.Contains(err.Error(), "busy store") || len(logs) < 2 || !strings.Contains(logs[0], "busy store") {
 		t.Errorf("Run = %v, log = %q", err, logs)
 	}
 }
