@@ -39,8 +39,12 @@ type Warnings []string
 
 const foreign = "the project has its own .ignore file, which aimd does not change, so search may miss tracked files"
 
-// errForeign means that the root .ignore belongs to the project.
-var errForeign = errors.New(foreign)
+var (
+	// errForeign means that the root .ignore belongs to the project.
+	errForeign = errors.New(foreign)
+	// errShown means that git would show the root .ignore.
+	errShown = errors.New("search may miss tracked files: aimd does not write an .ignore file here, because a .gitignore rule in the project (a line starting with \"!\") would make git show it")
+)
 
 // VisibleError means that the project's own rules cancel aimd's.
 type VisibleError struct{ Paths []string }
@@ -50,51 +54,111 @@ func (e *VisibleError) Error() string {
 		strings.Join(e.Paths, ", "))
 }
 
-// Apply writes the rules to .git/info/exclude and .ignore. It asks Git whether
+// Apply does FromGit, then Searchable.
+func Apply(d *projfs.Dir, r Rules) (Warnings, error) {
+	hidden := FromGit(d, r)
+	var visible *VisibleError
+	if hidden != nil && (!errors.As(hidden, &visible) || !r.Partial) {
+		return nil, hidden
+	}
+	warnings, err := Searchable(d, r)
+	return warnings, errors.Join(hidden, err)
+}
+
+// FromGit hides the tracked paths through .git/info/exclude. It asks Git whether
 // every path is really hidden, including files that do not exist yet, and returns a
 // VisibleError if one is not. Nothing that was hidden and is still tracked becomes
 // visible on the way.
-func Apply(d *projfs.Dir, r Rules) (Warnings, error) {
+func FromGit(d *projfs.Dir, r Rules) error {
 	for _, t := range r.Tracked {
 		if err := CheckName(t.Path); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	ours, err := ownsSearchFile(d)
+	if !d.InGit() {
+		return nil
+	}
+	ours, _, err := ownsSearchFile(d)
+	if err != nil {
+		return err
+	}
+	return errors.Join(hideFromGit(d, r.asSpelled(d), ours), d.StillThere())
+}
+
+// Verify returns a VisibleError if git would show one of the tracked paths now.
+func Verify(d *projfs.Dir, tracked []history.Tracked) error {
+	if !d.InGit() {
+		return nil
+	}
+	visible, err := Check(d.Path(), Probes(Rules{Tracked: tracked}.asSpelled(d).Tracked))
+	if err != nil {
+		return err
+	}
+	if len(visible) > 0 {
+		return &VisibleError{Paths: reported(visible)}
+	}
+	return nil
+}
+
+// Searchable lists the tracked paths in the root .ignore, so that search finds them
+// although Git ignores them. That file names private files, so it is only written
+// while Git ignores the file itself.
+func Searchable(d *projfs.Dir, r Rules) (Warnings, error) {
+	ours, inUse, err := ownsSearchFile(d)
 	if err != nil {
 		return nil, err
 	}
-	warnings, err := apply(d, r, ours)
-	if errors.Is(err, errForeign) {
-		// The project got its own .ignore since we looked. It must not stay hidden.
-		warnings, err = apply(d, r, false)
-	}
-	return warnings, errors.Join(err, d.StillThere())
-}
-
-func apply(d *projfs.Dir, r Rules, ours bool) (Warnings, error) {
-	var visible *VisibleError
-	if d.InGit() {
-		err := hideFromGit(d, r, ours)
-		if err != nil && (!errors.As(err, &visible) || !r.Partial) {
+	r = r.asSpelled(d)
+	needed := needsSearchFile(r, d.InGit())
+	var warnings Warnings
+	if ours && (needed || inUse) {
+		if err := setSearchEntry(d, true); err != nil {
+			return nil, err
+		}
+		warnings, err = makeSearchable(d, r, needed)
+		if errors.Is(err, errForeign) {
+			err = nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		// The project may have got its own .ignore just now.
+		if ours, _, err = ownsSearchFile(d); err != nil {
 			return nil, err
 		}
 	}
-	warnings, err := makeSearchable(d, r, ours)
-	if err == nil && visible != nil {
-		err = visible
+	if !ours && needed {
+		warnings = Warnings{foreign}
 	}
-	return warnings, err
+	if !ours || len(r.Tracked) == 0 {
+		// Git must see the project's own file.
+		if err := setSearchEntry(d, false); err != nil {
+			return nil, err
+		}
+	}
+	return warnings, errors.Join(d.StillThere())
 }
 
-func makeSearchable(d *projfs.Dir, r Rules, ours bool) (Warnings, error) {
-	needed := needsSearchFile(r, d.InGit())
-	if !ours {
-		if needed {
-			return Warnings{foreign}, nil
-		}
-		return nil, nil
+// setSearchEntry hides the root .ignore from git, or stops hiding it.
+func setSearchEntry(d *projfs.Dir, hidden bool) error {
+	if !d.InGit() {
+		return nil
 	}
+	const entry = "/" + searchFile
+	_, err := edit(d, projfs.Exclude, func(old []string) []string {
+		if hidden && slices.Contains(old, entry) {
+			return old
+		}
+		rest := slices.DeleteFunc(slices.Clone(old), func(e string) bool { return e == entry })
+		if hidden {
+			rest = append(rest, entry)
+		}
+		return rest
+	})
+	return err
+}
+
+func makeSearchable(d *projfs.Dir, r Rules, needed bool) (Warnings, error) {
 	var rules []string
 	if needed {
 		var err error
@@ -103,25 +167,54 @@ func makeSearchable(d *projfs.Dir, r Rules, ours bool) (Warnings, error) {
 		}
 	}
 	err := writeSearchFile(d, rules)
+	if errors.Is(err, errShown) {
+		return Warnings{errShown.Error()}, writeSearchFile(d, nil)
+	}
 	if errors.Is(err, projfs.ErrOtherDisk) {
 		return Warnings{"search may miss tracked files, because " + err.Error()}, nil
 	}
 	return nil, err
 }
 
+// asSpelled adds the present spelling of tracked paths that were renamed in a way
+// that macOS takes for the same name. Git and search tools do not.
+func (r Rules) asSpelled(d *projfs.Dir) Rules {
+	if !projfs.FoldsNames {
+		return r
+	}
+	tracked, closed := slices.Clone(r.Tracked), slices.Clone(r.Closed)
+	for _, t := range r.Tracked {
+		now, err := d.Spelling(t.Path)
+		if err != nil || now == t.Path {
+			continue // most likely it is not there, and will come back as it was
+		}
+		tracked = append(tracked, history.Tracked{Path: now, Dir: t.Dir})
+		for _, c := range r.Closed {
+			if rest, ok := strings.CutPrefix(c, t.Path); ok && (rest == "" || rest[0] == '/') {
+				closed = append(closed, now+rest)
+			}
+		}
+	}
+	r.Tracked, r.Closed = tracked, closed
+	return r
+}
+
 // Remove takes aimd's lines out of both files.
 func Remove(d *projfs.Dir) error {
+	ours, _, err := ownsSearchFile(d)
+	if err != nil {
+		return err
+	}
+	if ours {
+		// First, because it names private files and must not become visible to git.
+		if err := writeSearchFile(d, nil); err != nil && !errors.Is(err, errForeign) {
+			return err
+		}
+	}
 	if d.InGit() {
 		if _, err := edit(d, projfs.Exclude, func([]string) []string { return nil }); err != nil {
 			return err
 		}
-	}
-	ours, err := ownsSearchFile(d)
-	if err != nil || !ours {
-		return err
-	}
-	if err := writeSearchFile(d, nil); err != nil && !errors.Is(err, errForeign) {
-		return err
 	}
 	return nil
 }
@@ -140,9 +233,12 @@ func hideFromGit(d *projfs.Dir, r Rules, searchFileIsOurs bool) error {
 		entries = append(entries, e)
 	}
 	probes := Probes(r.Tracked)
-	if searchFileIsOurs && len(entries) > 0 {
+	if searchFileIsOurs {
+		// Also when nothing is tracked any more: Searchable has yet to empty it.
 		entries = append(entries, "/"+searchFile)
-		probes = append(probes, searchFile)
+		if !r.Partial && len(r.Tracked) > 0 {
+			probes = append(probes, searchFile)
+		} // otherwise Searchable warns and does without
 	}
 
 	// The old entries stay until the new ones are known to work.
@@ -247,27 +343,30 @@ func (c change) undo(d *projfs.Dir) error {
 	return nil
 }
 
-// ownsSearchFile reports whether aimd may write the root .ignore. One that the
-// project already has is left alone, and so is one in the project's Git, even if it
-// was only deleted here: aimd's lines name private files.
-func ownsSearchFile(d *projfs.Dir) (bool, error) {
+// ownsSearchFile reports whether aimd may write the root .ignore, and whether its
+// lines are there now. One that the project already has is left alone, and so is one
+// in the project's Git, even if it was only deleted here: aimd's lines name private
+// files.
+func ownsSearchFile(d *projfs.Dir) (ours, inUse bool, err error) {
 	now, err := d.ReadShared(projfs.SearchFile)
 	if errors.Is(err, projfs.ErrNotFile) {
-		return false, nil
+		return false, false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("reading %s: %w", searchFile, err)
+		return false, false, fmt.Errorf("reading %s: %w", searchFile, err)
 	}
 	if now != nil {
 		_, _, _, found, err := splitBlock(string(now))
 		if err != nil {
-			return false, fmt.Errorf("%s: %w", searchFile, err)
+			return false, false, fmt.Errorf("%s: %w", searchFile, err)
 		}
 		if !found {
-			return false, nil
+			return false, false, nil
 		}
+		inUse = true
 	}
-	return notInGit(d)
+	ours, err = notInGit(d)
+	return ours, inUse, err
 }
 
 func notInGit(d *projfs.Dir) (bool, error) {
@@ -279,14 +378,22 @@ func notInGit(d *projfs.Dir) (bool, error) {
 }
 
 // writeSearchFile sets aimd's block in .ignore. It returns errForeign if the file
-// belongs to the project by now.
+// belongs to the project by now, and errShown if git would show the new lines.
 func writeSearchFile(d *projfs.Dir, rules []string) error {
 	err := d.EditShared(projfs.SearchFile, func(now []byte) ([]byte, error) {
 		_, old, _, found, err := splitBlock(string(now))
 		if err != nil {
 			return nil, err
 		}
-		if (now == nil || !found) && len(rules) == 0 || found && slices.Equal(old, rules) {
+		if (now == nil || !found) && len(rules) == 0 {
+			return now, nil
+		}
+		if d.InGit() && len(rules) > 0 {
+			if visible, err := Check(d.Path(), []string{searchFile}); err != nil || len(visible) > 0 {
+				return nil, errors.Join(err, errShown)
+			}
+		}
+		if found && slices.Equal(old, rules) {
 			return now, nil
 		}
 		if now != nil && !found {
