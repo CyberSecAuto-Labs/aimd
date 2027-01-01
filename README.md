@@ -108,8 +108,8 @@ aimd track CLAUDE.md notes/
 # 3. After working on them
 aimd save
 
-# Or let aimd do that by itself, for all projects
-aimd watch
+# Or let aimd do that by itself in the background, for all projects
+aimd service start
 ```
 
 `aimd status` shows what is not saved yet, and `aimd doctor` checks that everything works.
@@ -141,7 +141,8 @@ See [docs/features.md](docs/features.md) for the details.
 | [`aimd restore`](docs/features.md#aimd-restore) | Put saved files back, from any version |
 | [`aimd log`](docs/features.md#aimd-log) | List the saved versions |
 | [`aimd status`](docs/features.md#aimd-status) | Show what changed and what needs attention |
-| [`aimd watch`](docs/features.md#aimd-watch) | Save every project by itself |
+| [`aimd service`](docs/features.md#aimd-service) | Save every project in the background |
+| [`aimd watch`](docs/features.md#aimd-watch) | The same in a terminal |
 | [`aimd doctor`](docs/features.md#aimd-doctor) | Check that everything works |
 | [`aimd untrack`](docs/features.md#aimd-untrack) | Stop saving a file or folder |
 | [`aimd relocate`](docs/features.md#aimd-relocate) | Tell aimd that a project moved |
@@ -157,7 +158,7 @@ Git ignores them, so `git add .` skips them. That does not help in three cases:
 - the project's Git already has the file
 - somebody runs `git add -f`
 
-aimd cannot prevent these, but `aimd track`, `aimd save`, `aimd watch` and `aimd status` warn you about the first two. If you see such a warning, check `git status` before you run `git add .`.
+aimd cannot prevent these, but `aimd track`, `aimd save`, `aimd status` and a notification from `aimd service` warn you about the first two. If you see such a warning, check `git status` before you run `git add .`.
 
 **Does aimd keep two machines in step?**
 No. It saves the files of one machine. Another machine can use the same private repository to get files back with `aimd relocate` and `aimd restore`, but aimd never merges changes. If two machines save to it, even in different projects, aimd notices, stops pushing and asks. After a yes, **this machine's files continue in every project**, also in those that only the other machine changed. The other versions stay in the history of the repository.
