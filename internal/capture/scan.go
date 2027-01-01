@@ -184,6 +184,9 @@ func (l listing) same(other listing) bool {
 func (s *scan) list() (listing, error) {
 	l := listing{size: map[string]int64{}, has: map[string]bool{}, held: map[string]Reason{}, skipped: map[string]Reason{}}
 	for _, t := range s.in.Info.Tracked {
+		if slices.ContainsFunc(s.in.Info.Tracked, func(o history.Tracked) bool { return o.Path != t.Path && under(t.Path, o.Path) }) {
+			continue // a part of another one
+		}
 		if err := s.listOne(&l, t); err != nil {
 			return l, err
 		}
