@@ -111,16 +111,16 @@ func (a *app) program() (string, error) {
 	if strings.Contains(exe, "/go-build") {
 		return "", errors.New("this aimd is only built for one run; install it first")
 	}
-	found, err := exec.LookPath("aimd")
-	if err != nil || !filepath.IsAbs(found) {
-		return exe, nil
-	}
-	here, err1 := os.Stat(exe)
-	there, err2 := os.Stat(found)
-	if err1 == nil && err2 == nil && os.SameFile(here, there) {
+	if found, err := exec.LookPath("aimd"); err == nil && filepath.IsAbs(found) && sameFile(exe, found) {
 		return found, nil
 	}
 	return exe, nil
+}
+
+func sameFile(a, b string) bool {
+	fa, err1 := os.Stat(a)
+	fb, err2 := os.Stat(b)
+	return err1 == nil && err2 == nil && os.SameFile(fa, fb)
 }
 
 // mayReplace asks before a definition is changed or removed that somebody else wrote.
