@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/CyberSecAuto-Labs/aimd/internal/capture"
 	"github.com/CyberSecAuto-Labs/aimd/internal/engine"
 	"github.com/CyberSecAuto-Labs/aimd/internal/history"
 	"github.com/CyberSecAuto-Labs/aimd/internal/home"
@@ -22,7 +24,11 @@ import (
 	"github.com/CyberSecAuto-Labs/aimd/internal/watcher"
 )
 
+// logLimit is how big the log of the service gets. One older part is kept.
+const logLimit = 1 << 20
+
 func (a *app) watchCmd() *cobra.Command {
+	var as asService
 	c := &cobra.Command{
 		Use:     "watch",
 		GroupID: "saving",
@@ -35,15 +41,25 @@ It never asks. What needs an answer is left out, and 'aimd status' lists it. Sto
 with Ctrl-C, which saves what is still waiting.`,
 		Args: cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
-			return a.watch(c.Context())
+			return a.watch(c.Context(), as)
 		},
 	}
 	c.Flags().Bool("all", true, "")
 	_ = c.Flags().MarkDeprecated("all", "aimd watch always watches every project")
+	c.Flags().BoolVar(&as.on, "service", false, "")
+	c.Flags().StringVar(&as.log, "log", "", "")
+	_ = c.Flags().MarkHidden("service")
+	_ = c.Flags().MarkHidden("log")
 	return c
 }
 
-func (a *app) watch(ctx context.Context) error {
+// asService is how the background service runs aimd.
+type asService struct {
+	on  bool
+	log string // the file that the output goes to, to keep it small
+}
+
+func (a *app) watch(ctx context.Context, as asService) error {
 	if a.dryRun {
 		return errors.New("`aimd watch` has no dry run; `aimd save --all --dry-run` shows what it would save")
 	}
@@ -57,12 +73,15 @@ func (a *app) watch(ctx context.Context) error {
 	}
 	defer func() { _ = presence.Release() }()
 
-	l := &watchLog{a: a, last: map[string]string{}}
+	l := &watchLog{a: a, file: as.log, last: map[string]string{}}
+	if as.on {
+		l.alerts = newAlerts(a)
+	}
 	quiet := cmp.Or(a.Quiet, time.Minute)
 	w, err := watcher.New(watcher.Config{
-		Projects: func() ([]watcher.Target, error) { return a.targets(l) },
-		Save:     func(key string) error { return a.watchSave(l, key) },
-		Quiet:    quiet, Longest: cmp.Or(a.Longest, 10*time.Minute), Sweep: cmp.Or(a.Sweep, 15*time.Minute),
+		Projects: func() ([]watcher.Target, error) { return a.targets(l) }, Changed: home.ChangedPath(a.home),
+		Save:  func(key string) error { return a.watchSave(l, key) },
+		Quiet: quiet, Longest: cmp.Or(a.Longest, 10*time.Minute), Sweep: cmp.Or(a.Sweep, 15*time.Minute),
 		Log: l.print,
 	})
 	if err != nil {
@@ -109,6 +128,9 @@ func (a *app) targets(l *watchLog) ([]watcher.Target, error) {
 		} else {
 			targets = append(targets, watcher.Target{Key: k.Key, Root: k.Root, Tracked: k.Tracked, Except: k.Except})
 		}
+		if k.Problem != nil {
+			l.alerts.failing(k.Name, k.Problem)
+		}
 		l.note(k.Name, "project", problem)
 	}
 	return targets, nil
@@ -135,6 +157,7 @@ func (a *app) watchSave(l *watchLog, key string) error {
 	if errors.Is(err, engine.ErrNotTracked) {
 		return nil // removed meanwhile
 	}
+	l.alerts.failing(p.Name, err)
 	if what := changes(r.Result.Changed, r.Result.New, r.Result.Deleted); what != "" && r.Made {
 		l.print(p.Name + ": saved " + what)
 	}
@@ -150,6 +173,7 @@ func (a *app) watchSave(l *watchLog, key string) error {
 	case history.Pushed, history.NothingToPush, history.NotPushed:
 	}
 	l.note("", "push", push)
+	l.pushAlerts(e, r.Push)
 	l.attention(p.Name, r)
 	return nil
 }
@@ -161,6 +185,7 @@ func (l *watchLog) attention(name string, r engine.Report) {
 		held = files(n) + " not saved, `aimd status` says why"
 	}
 	l.note(name, "held", held)
+	l.fileAlerts(name, r)
 	for about, paths := range map[string][]string{
 		"can be seen by Git, because a rule in this project's .gitignore shows it": r.Visible,
 		"is already in this project's Git, so it can't be hidden":                  r.InGit,
@@ -183,16 +208,52 @@ func (l *watchLog) attention(name string, r engine.Report) {
 	l.note(name, "kept", text)
 }
 
+// fileAlerts shows what the user has to decide or repair in a project.
+func (l *watchLog) fileAlerts(name string, r engine.Report) {
+	var ask []string
+	for p, why := range r.Result.Held {
+		if why == capture.Deleted || why == capture.LikelySecret {
+			ask = append(ask, p)
+		}
+	}
+	need := map[bool]string{true: "needs", false: "need"}[len(ask) == 1]
+	l.alerts.about("held "+name, fmt.Sprintf("%s: %s %s an answer. Run `aimd save` there", name, files(len(ask)), need), ask...)
+	l.alerts.about("seen "+name, name+": Git can see a private file. Run `aimd status` there", slices.Concat(r.Visible, r.InGit)...)
+}
+
+// pushAlerts shows that saves stay on this machine. Being offline is normal, unless it
+// lasts.
+func (l *watchLog) pushAlerts(e *engine.Engine, state history.PushState) {
+	const unknown, waiting = "unknown saves", "unpushed saves"
+	switch state {
+	case history.Pushed, history.NothingToPush:
+		l.alerts.about(unknown, "")
+		l.alerts.about(waiting, "")
+	case history.UnknownSaves:
+		l.alerts.about(unknown, "Saves are not pushed, because another machine saved something. Run `aimd save` to decide", "it")
+	case history.Offline, history.Rejected:
+		if since, err := e.Store.PendingSince(); err == nil && !since.IsZero() && l.a.Now().Sub(since) >= unpushedLimit {
+			l.alerts.about(waiting, "Nothing could be pushed for a day. Run `aimd save` to see why", "it")
+		}
+	case history.NotPushed:
+	}
+}
+
 // watchLog prints lines with the time, and lasting problems only once.
 type watchLog struct {
-	a    *app
-	mu   sync.Mutex
-	last map[string]string
+	a      *app
+	file   string  // where the lines end up, "" if that is not known
+	alerts *alerts // nil in a terminal
+	mu     sync.Mutex
+	last   map[string]string
 }
 
 func (l *watchLog) print(s string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.file != "" {
+		_ = home.TrimLog(l.file, logLimit)
+	}
 	_, _ = fmt.Fprintln(l.a.Out, time.Now().Format("15:04:05")+" "+output.Line(s))
 }
 

@@ -16,6 +16,7 @@ import (
 	"github.com/CyberSecAuto-Labs/aimd/internal/engine"
 	"github.com/CyberSecAuto-Labs/aimd/internal/history"
 	"github.com/CyberSecAuto-Labs/aimd/internal/home"
+	"github.com/CyberSecAuto-Labs/aimd/internal/notify"
 	"github.com/CyberSecAuto-Labs/aimd/internal/output"
 )
 
@@ -26,6 +27,10 @@ type Env struct {
 	Terminal bool // somebody can see questions and answer them
 	// Quiet, Longest and Sweep replace the usual times of `aimd watch`.
 	Quiet, Longest, Sweep time.Duration
+	// Notify shows a desktop notification, and Now is the clock behind them. They are
+	// notify.Send and time.Now if nil.
+	Notify func(title, text string) error
+	Now    func() time.Time
 }
 
 // app is one run of aimd.
@@ -61,6 +66,12 @@ func Execute() {
 // New returns the aimd command.
 func New(env Env) *cobra.Command {
 	a := &app{Env: env, in: bufio.NewReader(env.In)}
+	if a.Notify == nil {
+		a.Notify = notify.Send
+	}
+	if a.Now == nil {
+		a.Now = time.Now
+	}
 	root := &cobra.Command{
 		Use:   "aimd",
 		Short: "Private AI context files for your projects",
