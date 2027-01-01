@@ -12,7 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License"></a>
 </p>
 
-Keep your private AI context files (`CLAUDE.md`, `AGENTS.md`, a folder of notes) out of shared repos, and save every version in a private Git repository of your own.
+Keep your private AI context files (`CLAUDE.md`, `AGENTS.md`, a folder of notes) out of shared repos, and save them, with their history, in a private Git repository of your own.
 
 ## Quick example
 
@@ -24,6 +24,8 @@ aimd restore notes/plan.md      # go back to the last save
 ```
 
 Your files stay ordinary files, right where they are. They no longer show up in `git status`, but your AI tools can still find, read and edit them.
+
+> **Save before you switch branches or clean up.** Git takes hidden files for unimportant ones. Switching to a branch that has a file with the same name replaces yours without a warning, and `git clean -x` or `-X` deletes them. aimd can bring back what was saved, but not what you wrote since. See [Git commands that replace or delete your files](docs/features.md#git-commands-that-replace-or-delete-your-files).
 
 ## Why aimd
 
@@ -112,9 +114,7 @@ aimd watch
 
 `aimd status` shows what is not saved yet, and `aimd doctor` checks that everything works.
 
-> **Before you switch branches:** if another branch of the project has a file with the same name as one of yours, switching to it replaces your file without a warning, because Git takes hidden files for unimportant ones. `aimd track` and `aimd status` tell you if that can happen. Run `aimd save` first, and `aimd restore <path>` brings your file back.
-
-**Upgrading from `v0.1.0-alpha.12` or older?** Those versions replaced your files with symlinks. The new version does not read their store: it needs a new, empty repository. Before upgrading, run `aimd reset` with the old version, which puts the real files back. Then move `~/.aimd` away, upgrade, and start with `aimd init`. Your old repository stays as it is.
+**Upgrading from `v0.1.0-alpha.12` or older?** Those versions replaced your files with symlinks, and the new one needs a new, empty repository. Follow [these steps](docs/upgrading.md), which keep your files hidden from Git all the time. Do not run `aimd reset` with the old version: it shows your files to Git.
 
 ## How it works
 
@@ -126,9 +126,9 @@ flowchart LR
 ```
 
 - **Hidden from Git:** aimd lists your files in `.git/info/exclude`, which is never committed. It checks that Git really ignores them, and warns you if a rule in the project shows them anyway.
-- **Found by search:** tools built on ripgrep skip what Git ignores, so aimd also writes an `.ignore` file that brings your files back. That file is hidden from Git as well. If the project already has its own `.ignore`, aimd leaves it alone and says so.
+- **Found by search:** tools built on ripgrep skip what Git ignores, so aimd also writes an `.ignore` file that brings your files back. That file is hidden from Git as well. If the project already has its own `.ignore`, aimd leaves it alone and says so. This is a convenience: another rule, for example in `.rgignore`, can still leave a file out.
 - **Saved one way:** a save copies from the project to the store and pushes. It never changes files in the project. Only `aimd restore` does that, and it saves your current version first.
-- **Careful with secrets and deletions:** aimd asks before it saves something that looks like a secret, and before it records several files as deleted.
+- **Careful with secrets and deletions:** aimd asks before it saves something that [looks like a secret](docs/features.md#secrets), and before it records several files as deleted.
 - **Plain Git:** the store is an ordinary Git repository with your files in it. You can read it without aimd.
 
 ## Commands
@@ -153,19 +153,25 @@ See [docs/features.md](docs/features.md) for the details.
 ## FAQ
 
 **Can my files end up in the project's repository?**
-Not by accident. Git ignores them, so `git add .` skips them. `git add -f <file>` still adds one, and a file that the project's Git already has cannot be hidden: aimd tells you if you track one.
+Git ignores them, so `git add .` skips them. That does not help in three cases:
+
+- a rule in the project's own `.gitignore`, such as `!AGENTS.md`, shows them anyway
+- the project's Git already has the file
+- somebody runs `git add -f`
+
+aimd cannot prevent these, but `aimd track`, `aimd save`, `aimd watch` and `aimd status` warn you about the first two. If you see such a warning, check `git status` before you run `git add .`.
 
 **Does aimd keep two machines in step?**
-No. It saves the files of one machine. Another machine can use the same private repository to get files back with `aimd relocate` and `aimd restore`, but aimd never merges changes. If both machines save the same project, aimd notices, stops pushing and asks which files to continue with. The other versions stay in the history.
+No. It saves the files of one machine. Another machine can use the same private repository to get files back with `aimd relocate` and `aimd restore`, but aimd never merges changes. If two machines save to it, even in different projects, aimd notices, stops pushing and asks. After a yes, **this machine's files continue in every project**, also in those that only the other machine changed. The other versions stay in the history of the repository.
 
 **Does it work outside Git repositories?**
-Yes. The folder in which you first run `aimd track` becomes the project.
+Yes. The folder in which you first run `aimd track` becomes the project. If you make it a Git repository later, run `aimd relocate` right after `git init`, before `git add`: until then, Git can see your files.
 
 **What if I am offline?**
 Saves are kept on your machine and pushed next time.
 
 **What does it not save?**
-Files over 50 MB, symlinks, and Git checkouts inside a tracked folder. `aimd status` lists them.
+Files over 50 MiB, symlinks, and Git checkouts inside a tracked folder. `aimd status` lists them.
 
 **Do I need a special server?**
 No, any Git server works, also your own.

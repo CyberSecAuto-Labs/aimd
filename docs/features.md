@@ -16,6 +16,10 @@ aimd keeps its own files in `~/.aimd`, or in the folder that the environment var
 
 **Questions.** Some commands ask before they go on. `--yes` answers yes to every question. If nobody can answer, for example in a script or when an AI agent runs aimd, it leaves out what it would have to ask about, does the rest, and says so.
 
+`--dry-run` asks nothing either, and shows what would be left out. With `--yes` as well, it shows what `--yes` would do.
+
+**Exit status.** A file that is left out is a warning, not an error. Look for lines with ⚠, or run `aimd status`.
+
 ---
 
 ## aimd init
@@ -50,14 +54,46 @@ $ aimd track AGENTS.md notes/
 
 In a Git repository, the repository is the project. Elsewhere, the folder in which you first run `aimd track` becomes the project.
 
-**Switching branches can replace your files.** If another branch has a file of the same name, Git replaces yours without a warning. aimd tells you which files and branches that concerns. Save before you switch, and use `aimd restore` afterwards.
+If you run `git init` in such a folder later, run `aimd relocate` right after it, before `git add`. Until then, Git can see your files, and what earlier restores kept in `.aimd-restore`.
+
+`aimd track` also saves the other tracked files of the project, like `aimd save`, and pushes them.
 
 Inside a tracked folder, aimd leaves out:
 
-- files that look like secrets, until you agree: `.env` files, private keys
-- files over 50 MB
+- files that look like [secrets](#secrets), until you agree
+- files over 50 MiB
 - symlinks, and folders that are Git checkouts of their own
 - what you untracked
+
+| Flag | Description |
+|---|---|
+| `--yes`, `-y` | Answer yes to every question, also about secrets |
+
+### Secrets
+
+aimd asks before it saves:
+
+- `.env` and `.env.*`, but not `.env.example`
+- `id_rsa`, and files that end in `.pem`, `.key` or `.p12`
+- any file with a private key in it (`-----BEGIN … PRIVATE KEY-----`)
+
+Nothing else counts as a secret: a password in `notes.txt` is saved without a question. aimd remembers your answer, also when the file changes, but asks again about a new private key. Files you said no to are left out of search as well. A new one can be found by search until the next save.
+
+### Git commands that replace or delete your files
+
+Git takes hidden files for unimportant ones:
+
+- **Switching to another branch** that has a file with the same name replaces yours without a warning. `aimd track` and `aimd status` tell you which files and branches that concerns.
+- **`git clean -x` and `git clean -X`** delete your files.
+
+aimd can only bring back what was saved, so run `aimd save` first. `aimd watch` saves with a delay of a minute or more.
+
+If it has happened, do not count on the last save: a save in the meantime, also one by `aimd watch`, has recorded the other file, or that yours is gone. Go back to the branch where the file was yours, and choose the version:
+
+```bash
+aimd log AGENTS.md                         # find the last version that was yours
+aimd restore AGENTS.md --version 7be03d1
+```
 
 ## aimd save
 
@@ -79,7 +115,11 @@ aimd asks:
 
 - before it saves a file that looks like a secret. It remembers the answer
 - before it records more than one file as deleted, or a tracked folder that is gone or empty. That could also be a drive that is not connected
-- before it goes on after another machine has saved something. Until you answer, saves stay on this machine. After a yes, this machine's files continue, and the other versions stay in the history
+- before it goes on after another machine has saved something, in any project. Until you answer, saves stay on this machine. After a yes, this machine's files continue **in every project**. A project that only the other machine has is not in the newest save any more. All of its versions stay in the history of the repository
+
+With `--yes`, all of these are answered with yes, the last one too.
+
+A single file that is gone counts as deleted without a question. Its saved versions stay in the history.
 
 | Flag | Description |
 |---|---|
@@ -100,9 +140,10 @@ aimd restore <path> --version <id>      # replace them with an older version
 $ aimd restore notes/plan.md --version 7be03d1
 ✓ Saved your current version first (c90d2e8)
 ✓ Restored notes/plan.md from yesterday
+✓ Pushed to your private store
 ```
 
-aimd saves your current version first, so you can always go back. A file whose present content cannot be saved is not replaced. When you restore a folder, files that are newer than that version stay.
+aimd saves your current version first, so you can always go back. That version is pushed too, even if you never saved it yourself. A file whose present content cannot be saved is not replaced. When you restore a folder, files that are newer than that version stay.
 
 Close the file in your editor first. If an edit comes in during a restore anyway, aimd keeps it and tells you where it is.
 
@@ -155,9 +196,11 @@ aimd watch
 
 aimd saves every project once on start. After that, it saves a project after a minute without changes, or after ten minutes of constant ones. Several edits in that time become one version.
 
-It never asks. What needs an answer is left out until you run `aimd save` in a terminal, and `aimd status` lists it. Ctrl-C stops it, after saving what is still waiting.
+It never asks. What needs an answer is left out until you run `aimd save` in a terminal, and `aimd status` lists it. Ctrl-C stops it, after saving what is still waiting. If that takes more than 15 seconds, it names the projects that are not saved.
 
-To run it in the background, use the templates for [macOS](launchd.plist) and [Linux](aimd.service).
+Every 15 minutes, it looks for projects and paths that were tracked since it started. Until then, run `aimd save` yourself after editing them.
+
+To run it in the background, use the templates for [macOS](launchd.plist) and [Linux](aimd.service). Each says at the top how to install it, with the path of your aimd.
 
 ## aimd doctor
 
@@ -167,7 +210,7 @@ Check that everything works.
 aimd doctor [--all]
 ```
 
-It checks that your private repository can be reached, that Git cannot see your files, that search can find them, that nothing waits after a restore, and that no symlinks of an older aimd are left. It changes nothing, and ends with an error if something is marked ✗, so scripts can use it.
+It checks that your private repository can be reached, that Git cannot see your files, that aimd's rules for search are in place, that nothing waits after a restore, and that no symlinks of an older aimd are left. It changes nothing, and ends with an error if something is marked ✗, so scripts can use it.
 
 | Flag | Description |
 |---|---|
@@ -183,6 +226,12 @@ aimd untrack <path>
 
 It stays in the project, and its saved versions stay in the history. Git can see it afterwards, unless it is inside a folder that is still tracked. Check `git status` before `git add .`.
 
+`aimd untrack .` stops saving everything in the project, and asks first. Any `aimd untrack` also saves the other tracked files of the project, like `aimd save`, and pushes them.
+
+| Flag | Description |
+|---|---|
+| `--yes`, `-y` | Answer yes to every question, also about secrets in files that are still tracked |
+
 ## aimd relocate
 
 Tell aimd that a project is in this folder now.
@@ -192,6 +241,8 @@ aimd relocate [<project>]
 ```
 
 Run it in the new folder after you moved a project, or on a new machine after cloning it. It does not touch your files. `aimd restore` then puts back those that are missing.
+
+Also run it after `git init` in a folder that was not a Git repository, before `git add`.
 
 aimd supports one copy of each project per machine.
 
@@ -203,7 +254,7 @@ Stop saving a whole project.
 aimd remove [<project>]
 ```
 
-This takes the project out of your private store and forgets it on this machine. Its files stay in the project, and Git can see them afterwards. Saved versions stay in the history of your private repository.
+This takes the project out of your private store and forgets it on this machine. Its files stay in the project, and Git can see them afterwards. Saved versions stay in the history of your private repository. Without a connection, the next `aimd save` pushes that, also if no project is left.
 
 | Flag | Description |
 |---|---|
@@ -217,13 +268,23 @@ Undo aimd's changes in every project on this machine.
 aimd reset [--remote]
 ```
 
-Run it before uninstalling aimd. It takes aimd's lines out of `.git/info/exclude` and `.ignore`, and forgets the projects. All files stay where they are.
+It takes aimd's lines out of `.git/info/exclude` and `.ignore`, and forgets the projects. All files stay where they are. A project that is not in its folder any more keeps those lines.
+
+**Before uninstalling aimd:**
+
+1. Stop `aimd watch`.
+2. Run `aimd relocate` in projects you have moved.
+3. Run `aimd save --all`, then `aimd status --all`. It must not say that saves are not pushed yet. After a reset, aimd no longer saves these projects.
+4. Run `aimd reset`.
+5. Delete `~/.aimd` only if you are sure that everything is in your private repository. Otherwise keep a copy.
 
 > **Git can see your private files afterwards.** Check `git status` before `git add .` in those projects.
 
-With `--remote`, it also empties your private repository, with all saved versions, for every machine. This cannot be undone, so you have to type the address of the repository. `--yes` is not enough.
+With `--remote`, it also replaces the `main` branch of your private repository, and the store on this machine, with an empty save. This cannot be undone, so you have to type the address of the repository. `--yes` is not enough.
+
+> **This is no secure deletion.** Other branches and tags in that repository, and the stores of your other machines, keep what they have, and another machine can push it again. Your Git server may also keep old commits for a while. To be rid of everything, delete the repository there, and `~/.aimd` on every machine.
 
 | Flag | Description |
 |---|---|
 | `--yes`, `-y` | Do not ask. Has no effect on `--remote` |
-| `--remote` | Also empty your private repository, with its history |
+| `--remote` | Also empty the `main` branch of your private repository |
