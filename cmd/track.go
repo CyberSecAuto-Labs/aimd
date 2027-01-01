@@ -159,6 +159,7 @@ func (a *app) untrack(e *engine.Engine, given string) error {
 func (a *app) untracked(r engine.Report, rel string, folder bool) {
 	if a.dryRun {
 		a.ok("Would stop saving %s", rel)
+		a.attention(r)
 		_ = a.dry()
 		return
 	}

@@ -76,11 +76,13 @@ func (s *session) add(info history.Info, rel string) (history.Info, error) {
 		return info, fmt.Errorf("%s cannot be tracked: it is a %s", rel, kind)
 	}
 
-	if i := slices.IndexFunc(info.Except, func(x string) bool { return under(rel, x) }); i >= 0 {
-		if info.Except[i] != rel {
+	if i := slices.IndexFunc(info.Except, func(x string) bool { return underSpelled(rel, x) }); i >= 0 {
+		if onThisSystem(info.Except[i]) != onThisSystem(rel) {
 			return info, fmt.Errorf("%s is inside %s, which you untracked; track that again instead", rel, info.Except[i])
 		}
 		info.Except = slices.Delete(slices.Clone(info.Except), i, i+1)
+		// Another spelling of it may be there as well.
+		info.Except = slices.DeleteFunc(info.Except, func(x string) bool { return onThisSystem(x) == onThisSystem(rel) })
 		return info, nil
 	}
 	if covered(info, rel) {
@@ -89,9 +91,31 @@ func (s *session) add(info history.Info, rel string) (history.Info, error) {
 	if err := s.refuseName(rel); err != nil {
 		return info, err
 	}
-	info.Tracked = slices.DeleteFunc(slices.Clone(info.Tracked), func(t history.Tracked) bool { return under(t.Path, rel) })
+	info.Tracked = s.without(info.Tracked, rel)
 	info.Tracked = append(info.Tracked, history.Tracked{Path: rel, Dir: kind == projfs.Folder})
 	return info, nil
+}
+
+// without returns what is tracked without the paths inside rel, which is tracked from
+// now on. A folder whose files are all missing stays in it: it may be a drive that is
+// not connected, and only somebody who tracks it can be asked about that.
+func (s *session) without(tracked []history.Tracked, rel string) []history.Tracked {
+	return slices.DeleteFunc(slices.Clone(tracked), func(t history.Tracked) bool {
+		return under(t.Path, rel) && (t.Path == rel || !t.Dir || !s.allMissing(t.Path))
+	})
+}
+
+// allMissing reports whether a folder has saved files, and none of them is there.
+func (s *session) allMissing(dir string) bool {
+	saved := false
+	for p := range s.last {
+		if under(p, dir) {
+			if saved = true; isFile(filepath.Join(s.p.Root, p)) && exists(filepath.Join(s.p.Root, p)) {
+				return false
+			}
+		}
+	}
+	return saved
 }
 
 func errUnreadable(found []projfs.Entry) error {
@@ -144,13 +168,13 @@ func (e *Engine) Untrack(given string) (Report, error) {
 
 	info, before := s.info, len(s.info.Tracked)
 	info.Tracked = slices.DeleteFunc(slices.Clone(info.Tracked), func(t history.Tracked) bool { return rel == "" || under(t.Path, rel) })
-	inFolder := len(info.Tracked) == before && covered(info, rel) &&
-		!excepted(info, rel)
+	// Also if the path itself was tracked: see without.
+	inFolder := covered(info, rel) && !excepted(info, rel)
 	if len(info.Tracked) == before && !inFolder {
 		return s.finishUntrack(given, rel)
 	}
 	info.Except = slices.DeleteFunc(slices.Clone(info.Except), func(x string) bool {
-		return !covered(info, x) || (inFolder && under(x, rel))
+		return !covered(info, x) || (inFolder && underSpelled(x, rel))
 	})
 	if inFolder {
 		info.Except = append(info.Except, rel)
@@ -214,8 +238,12 @@ func covered(info history.Info, rel string) bool {
 
 // excepted reports whether the user untracked p inside a tracked folder.
 func excepted(info history.Info, p string) bool {
-	return slices.ContainsFunc(info.Except, func(x string) bool { return under(p, x) })
+	return slices.ContainsFunc(info.Except, func(x string) bool { return underSpelled(p, x) })
 }
+
+// underSpelled is under for names that this system may take for the same. In doubt,
+// what the user untracked stays out.
+func underSpelled(p, dir string) bool { return under(onThisSystem(p), onThisSystem(dir)) }
 
 // under reports whether p is dir or inside it.
 func under(p, dir string) bool { return p == dir || strings.HasPrefix(p, dir+"/") }

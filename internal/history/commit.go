@@ -41,6 +41,19 @@ func (s *Store) Commit(c Change) (CommitID, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
+	// Also what did not change, and even if nothing did: a save says that the files are
+	// safe. Git only notices damage when it reads them.
+	if !c.Remove {
+		root, mine := projects+c.Key+"/", map[BlobID]bool{}
+		for p, e := range want {
+			if strings.HasPrefix(p, root) {
+				mine[BlobID(e.id)] = true
+			}
+		}
+		if err := s.CheckBlobs(mine); err != nil {
+			return "", false, err
+		}
+	}
 	if maps.Equal(before, want) && !c.Again {
 		return parent, false, nil
 	}
@@ -59,15 +72,6 @@ func (s *Store) Commit(c Change) (CommitID, bool, error) {
 	}
 	if !maps.Equal(got, want) {
 		return "", false, errors.New("the new save does not match your files; nothing was saved")
-	}
-	fresh := map[BlobID]bool{}
-	for p, e := range want {
-		if before[p] != e {
-			fresh[BlobID(e.id)] = true
-		}
-	}
-	if err := s.checkBlobs(fresh); err != nil {
-		return "", false, err
 	}
 	if s.beforeMove != nil {
 		s.beforeMove()

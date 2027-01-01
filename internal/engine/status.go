@@ -211,8 +211,8 @@ func (s *session) known(key string) (Known, error) {
 	switch {
 	case errors.Is(err, history.ErrNothingSaved):
 		k.Problem = ErrNotTracked
-	case err != nil:
-		return k, fmt.Errorf("the private store: %w", err)
+	case err != nil: // the others may be fine
+		k.Problem = fmt.Errorf("the private store: %w", err)
 	default:
 		k.Name, k.RemoteURL, k.Tracked, k.Except = info.Name, info.RemoteURL, info.Tracked, info.Except
 	}

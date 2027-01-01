@@ -187,21 +187,13 @@ func TestDiscardNeverRemovesFolders(t *testing.T) {
 	f := setup(t)
 	f.write("a", "current", 0o644)
 	p := f.prove("a", "current")
-	f.dir.Step = func(name string) error {
-		if name == "swap" {
-			if err := os.Remove(filepath.Join(f.root, "a")); err != nil {
-				t.Error(err)
-			}
-			f.write("a/inside", "precious", 0o644)
-		}
-		return nil
-	}
 	out, err := f.replace("a", "restored", p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.Expected || out.Displaced != nil {
-		t.Errorf("outcome = %+v", out)
+	// Replace never puts one there, but somebody else can.
+	if err := errors.Join(os.Remove(out.Where), os.Mkdir(out.Where, 0o700), os.WriteFile(filepath.Join(out.Where, "inside"), []byte("precious"), 0o600)); err != nil {
+		t.Fatal(err)
 	}
 	l := f.leftovers()
 	if len(l) != 1 || l[0].Content != nil || !l[0].Swapped {

@@ -106,7 +106,7 @@ func (s *session) save(info history.Info, verb string, partial bool) (Report, er
 		return r, err
 	}
 	// Answers must not be lost if the commit is the last thing that happens.
-	unrestored := s.record.Projects[s.p.Key].Unrestored && slices.Contains(slices.Collect(maps.Values(r.Result.Held)), capture.Deleted)
+	unrestored := s.record.Projects[s.p.Key].Unrestored && s.anyMissing(r.Result.Files)
 	if err := s.rememberPlace(unrestored, r.Result.Answers); err != nil {
 		return r, err
 	}
@@ -119,6 +119,16 @@ func (s *session) save(info history.Info, verb string, partial bool) (Report, er
 		return r, err
 	}
 	return r, s.finish(&r, info, both)
+}
+
+// anyMissing reports whether one of the saved files is not here, whatever the reason.
+func (s *session) anyMissing(files history.Tree) bool {
+	for p := range files {
+		if full := filepath.Join(s.p.Root, p); !exists(full) || !isFile(full) {
+			return true
+		}
+	}
+	return false
 }
 
 // preview is save without any effect. What was answered is not remembered.
