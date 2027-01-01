@@ -357,7 +357,7 @@ func TestResetAndAnUnusualService(t *testing.T) {
 	u.started(t, s, false)
 
 	// The system does not say whether there is one.
-	u.Track(u.Git, "AGENTS.md")
+	u.ok("relocate")
 	for _, name := range []string{"launchctl", "systemctl"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\necho 'no answer' >&2; exit 1\n"), 0o700); err != nil {
 			t.Fatal(err)
