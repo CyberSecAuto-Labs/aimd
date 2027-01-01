@@ -34,6 +34,10 @@ func withManager(t *testing.T) (u *user, dir string, s *service.Service) {
 	}
 	u = tracking(t)
 	dir = t.TempDir()
+	u.program = filepath.Join(dir, "aimd")
+	if err := os.WriteFile(u.program, nil, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range []string{"launchctl", "systemctl"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.ReplaceAll(fakeManagers, "%DIR%", dir)), 0o700); err != nil {
 			t.Fatal(err)
@@ -55,6 +59,19 @@ func (u *user) started(t *testing.T, s *service.Service, want bool) {
 	if err != nil || st.Running != want || st.Installed != want {
 		t.Fatalf("state = %+v, %v; want running = %v", st, err, want)
 	}
+}
+
+// `go run` deletes the program when it ends.
+func TestServiceNeedsAnInstalledAimd(t *testing.T) {
+	u, _, s := withManager(t)
+	u.program = ""
+	if exe, err := os.Executable(); err != nil || !strings.Contains(exe, "/go-build") {
+		t.Skip("these tests were built to stay")
+	}
+	if out, err := u.run("service", "start"); err == nil || !strings.Contains(err.Error(), "install it first") {
+		t.Errorf("start = %v\n%s", err, out)
+	}
+	u.started(t, s, false)
 }
 
 func TestServiceCommands(t *testing.T) {
