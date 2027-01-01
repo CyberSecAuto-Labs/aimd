@@ -89,6 +89,13 @@ func (a *app) watch(ctx context.Context, as asService) error {
 	}
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if as.on {
+		now := home.Running{PID: os.Getpid(), Version: buildInfo.version}
+		if err := now.Save(a.home); err != nil {
+			return fmt.Errorf("starting to watch: %w", err)
+		}
+		go a.untilReplaced(ctx, l, stop)
+	}
 	l.print(fmt.Sprintf("watching; a project is saved after %v without changes", quiet))
 	err = w.Run(ctx)
 	l.print("stopped")

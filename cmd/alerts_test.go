@@ -14,8 +14,8 @@ import (
 	"github.com/CyberSecAuto-Labs/aimd/cmd"
 )
 
-// service is `aimd watch` as the background service runs it. It saves only when told.
-type service struct {
+// background is `aimd watch` as the background service runs it. It saves only when told.
+type background struct {
 	*user
 	out *buffer
 
@@ -25,10 +25,21 @@ type service struct {
 	stop  func() error
 }
 
-func startService(u *user, args ...string) *service {
+func startService(u *user, args ...string) *background {
 	u.t.Helper()
-	s := &service{user: u, out: &buffer{}}
+	return startServiceWith(u, "", args...)
+}
+
+// startServiceWith is startService with a path where new versions of aimd appear. The
+// service flag is set if there are no others.
+func startServiceWith(u *user, program string, args ...string) *background {
+	u.t.Helper()
+	if program != "" && len(args) == 0 {
+		args = []string{"--service"}
+	}
+	s := &background{user: u, out: &buffer{}}
 	c := cmd.New(cmd.Env{In: strings.NewReader(""), Out: s.out, Err: s.out,
+		Program: program, LookEvery: 50 * time.Millisecond,
 		Quiet: 30 * time.Millisecond, Longest: time.Second, Sweep: 200 * time.Millisecond,
 		Now: func() time.Time {
 			s.mu.Lock()
@@ -54,20 +65,20 @@ func startService(u *user, args ...string) *service {
 	return s
 }
 
-func (s *service) wait(d time.Duration) {
+func (s *background) wait(d time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.later += d
 }
 
-func (s *service) notes() []string {
+func (s *background) notes() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Clone(s.shown)
 }
 
 // want waits for these notifications, and a little for others that must not come.
-func (s *service) want(want ...string) {
+func (s *background) want(want ...string) {
 	s.t.Helper()
 	for end := time.Now().Add(20 * time.Second); len(s.notes()) < len(want) && time.Now().Before(end); {
 		time.Sleep(20 * time.Millisecond)
@@ -79,7 +90,7 @@ func (s *service) want(want ...string) {
 }
 
 // rounds waits until every project was looked at n times more.
-func (s *service) rounds(n int) {
+func (s *background) rounds(n int) {
 	s.t.Helper()
 	for i := range n {
 		name := fmt.Sprintf("notes/round-%d-%d", i, time.Now().UnixNano())
