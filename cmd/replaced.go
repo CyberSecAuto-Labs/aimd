@@ -20,10 +20,7 @@ func (a *app) untilReplaced(ctx context.Context, l *watchLog, end func()) {
 	if !filepath.IsAbs(program) {
 		return
 	}
-	mine, err := os.Stat(program)
-	if err != nil {
-		mine = nil // whatever comes is new
-	}
+	mine := look(program) // if there is none, whatever comes is new
 	var seen, broken os.FileInfo
 	every := time.NewTicker(cmp.Or(a.LookEvery, time.Minute))
 	defer every.Stop()
@@ -33,9 +30,9 @@ func (a *app) untilReplaced(ctx context.Context, l *watchLog, end func()) {
 			return
 		case <-every.C:
 		}
-		now, err := os.Stat(program)
+		now := look(program)
 		switch {
-		case err != nil, same(now, mine), same(now, broken):
+		case now == nil, same(now, mine), same(now, broken):
 			seen = nil
 		case !same(now, seen):
 			seen = now
@@ -44,7 +41,7 @@ func (a *app) untilReplaced(ctx context.Context, l *watchLog, end func()) {
 				broken = now
 				l.print("there is a new version of aimd, but it does not start; going on with this one")
 			}
-		case !unchanged(program, now):
+		case !same(look(program), now):
 			seen = nil
 		default:
 			l.print("there is a new version of aimd; starting that one")
@@ -59,9 +56,13 @@ func same(a, b os.FileInfo) bool {
 	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && a.Mode() == b.Mode()
 }
 
-func unchanged(program string, before os.FileInfo) bool {
-	now, err := os.Stat(program)
-	return err == nil && same(now, before)
+// look returns nil if the program is not there.
+func look(program string) os.FileInfo {
+	fi, err := os.Stat(program) //nolint:gosec // the path that this very program was started with
+	if err != nil {
+		return nil
+	}
+	return fi
 }
 
 // starts reports whether the program runs and knows how to be a service. An old one does
