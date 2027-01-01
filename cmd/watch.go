@@ -229,6 +229,11 @@ func (l *watchLog) attention(p engine.Project, r engine.Report) {
 		}
 		l.note(p.Key, p.Name, about, text)
 	}
+	var moved []string
+	for _, m := range r.Moves {
+		moved = append(moved, movedText(m))
+	}
+	l.note(p.Key, p.Name, "moved", strings.Join(moved, "; "))
 	exposed := ""
 	if len(r.Exposed) > 0 {
 		exposed = list(r.Exposed) + " " + exposedText
@@ -256,6 +261,11 @@ func (l *watchLog) fileAlerts(p engine.Project, r engine.Report) {
 	}
 	need := map[bool]string{true: "needs", false: "need"}[len(ask) == 1]
 	l.alerts.about("held "+p.Key, fmt.Sprintf("%s: %s %s an answer. Run `aimd save` there", p.Name, files(len(ask)), need), ask...)
+	var moved []string
+	for _, m := range r.Moves {
+		moved = append(moved, m.To.Path)
+	}
+	l.alerts.about("moved "+p.Key, p.Name+": something private was renamed, and Git can see it. Run `aimd save` there", moved...)
 	l.alerts.about("seen "+p.Key, p.Name+": Git can see a private file. Run `aimd status` there", slices.Concat(r.Visible, r.InGit, r.Exposed)...)
 }
 

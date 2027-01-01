@@ -91,7 +91,7 @@ func summary(st engine.Status) string {
 	if n := len(st.Held) + len(st.Skipped); n > 0 {
 		parts = append(parts, fmt.Sprintf("%d not saved", n))
 	}
-	if n := len(st.InGit) + len(st.Visible) + len(st.Exposed) + len(st.OtherBranches) + len(st.Leftovers) + len(st.Warnings); n > 0 {
+	if n := len(st.InGit) + len(st.Visible) + len(st.Exposed) + len(st.Moves) + len(st.OtherBranches) + len(st.Leftovers) + len(st.Warnings); n > 0 {
 		parts = append(parts, count(n, "warning"))
 	}
 	return strings.Join(parts, ", ")
@@ -120,6 +120,7 @@ func (a *app) status(name string, st engine.Status) {
 	for _, p := range st.Deleted {
 		a.change("%s is deleted", p)
 	}
+	a.moves(st.Moves)
 	a.held(st.Held)
 	for _, p := range slices.Sorted(maps.Keys(st.Skipped)) {
 		if why := st.Skipped[p]; why == capture.TooBig || why == capture.BadName || why == capture.Unreadable {

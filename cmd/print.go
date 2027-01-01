@@ -119,6 +119,11 @@ func shown(t history.Tracked) string {
 
 // saved prints what a save did.
 func (a *app) saved(r engine.Report) {
+	word := map[bool]string{true: "Would track", false: "Tracking"}[a.dryRun]
+	for _, m := range r.Followed {
+		how := map[bool]string{true: "as well as", false: "instead of"}[m.Both]
+		a.ok("%s %s %s %s", word, shown(m.To), how, shown(m.From))
+	}
 	what := changes(r.Result.Changed, r.Result.New, r.Result.Deleted)
 	all := everything(len(r.Result.Held) + len(r.Result.Skipped) + len(r.Kept))
 	switch {
@@ -165,6 +170,7 @@ func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 // attention prints what a save could not do as usual.
 func (a *app) attention(r engine.Report) {
+	a.moves(r.Moves)
 	a.visible(r.Visible, r.InGit)
 	a.exposed(r.Exposed)
 	a.held(r.Result.Held)
@@ -192,6 +198,16 @@ func (a *app) visible(visible, inGit []string) {
 	}
 }
 
+func (a *app) moves(moves []engine.Move) {
+	for _, m := range moves {
+		a.warn("%s. Run `aimd save` in a terminal to hide and save it there", movedText(m))
+	}
+}
+
+func movedText(m engine.Move) string {
+	return shown(m.From) + " is now " + shown(m.To) + ", where Git can see it"
+}
+
 func (a *app) exposed(dirs []string) {
 	for _, d := range dirs {
 		a.warn("%s/ %s", d, exposedText)
@@ -205,6 +221,7 @@ func (a *app) held(held map[string]capture.Reason) {
 	var gone []string
 	for _, p := range slices.Sorted(maps.Keys(held)) {
 		switch why := held[p]; why {
+		case capture.Moved: // see moves
 		case capture.Deleted:
 			gone = append(gone, p)
 		case capture.LikelySecret:
@@ -245,7 +262,7 @@ func reason(r capture.Reason) string {
 		return "it " + r.String()
 	case capture.TooBig, capture.Link, capture.Special, capture.NestedRepo:
 		return "it is " + r.String()
-	case capture.Refused, capture.BadName, capture.Deleted:
+	case capture.Refused, capture.BadName, capture.Deleted, capture.Moved:
 		return r.String()
 	}
 	return r.String()
