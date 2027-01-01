@@ -134,6 +134,9 @@ func (s *Service) Start(d Definition) error {
 	if err := check(d); err != nil {
 		return err
 	}
+	if _, ok := s.sys.(systemd); ok && strings.ContainsAny(d.Program, `"'\`) {
+		return fmt.Errorf("systemd cannot run %s, because of the quote or backslash in its path; move aimd somewhere else", d.Program)
+	}
 	if err := s.sys.unload(s.name); err != nil {
 		return err
 	}
