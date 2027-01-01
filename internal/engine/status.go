@@ -343,7 +343,7 @@ func (s *session) openForgotten(place home.Place) (why string, err error) {
 	}
 	// The folder that is open now counts, whatever was there a moment ago.
 	if _, ino := s.dir.ID(); ino != place.Ino || s.dir.StillThere() != nil {
-		return fmt.Sprintf("the project is not at %s any more", place.Path), nil
+		return fmt.Sprintf("the project is not at %s any more", place.Path), nil //nolint:nilerr // a reason, not a failure
 	}
 	return "", nil
 }
