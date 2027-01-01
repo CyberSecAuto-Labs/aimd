@@ -24,7 +24,7 @@ func (a *app) untilReplaced(ctx context.Context, l *watchLog, end func()) {
 	mine := look(program) // if there is none, whatever comes is new
 	var seen, broken os.FileInfo
 	// What does not start may only lack something that is still on its way. Ask it again,
-	// at last once in an hour.
+	// less and less often, but at least once an hour.
 	pause, left := 0, 0
 	every := time.NewTicker(cmp.Or(a.LookEvery, time.Minute))
 	defer every.Stop()
