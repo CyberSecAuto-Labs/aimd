@@ -1,0 +1,316 @@
+// Package hide keeps tracked files out of the project's Git and still searchable.
+//
+// Git does not look at files listed in .git/info/exclude. Search tools built on
+// ripgrep skip those too, unless a root .ignore file lists them again. aimd keeps a
+// block of its own lines in both files.
+package hide
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/CyberSecAuto-Labs/aimd/internal/history"
+	"github.com/CyberSecAuto-Labs/aimd/internal/projfs"
+)
+
+// madeUp stands for any file that may appear in a tracked folder.
+const madeUp = ".aimd-check"
+
+const searchFile = projfs.SearchFileName
+
+// Rules is what must be hidden and searchable in a project.
+type Rules struct {
+	Tracked []history.Tracked
+	// Closed is what search must not find inside tracked folders: files that were
+	// not saved, and paths the user untracked.
+	Closed []string
+	// Dotted means that a tracked folder contains a name starting with a dot.
+	Dotted bool
+	// Partial hides what can be hidden, even if some of it stays visible. Without
+	// it, one visible path takes everything back.
+	Partial bool
+}
+
+// Warnings are things the user should know that did not stop the work.
+type Warnings []string
+
+const foreign = "the project has its own .ignore file, which aimd does not change, so search may miss tracked files"
+
+// errForeign means that the root .ignore belongs to the project.
+var errForeign = errors.New(foreign)
+
+// VisibleError means that the project's own rules cancel aimd's.
+type VisibleError struct{ Paths []string }
+
+func (e *VisibleError) Error() string {
+	return fmt.Sprintf("git would still show %s; a .gitignore rule in the project (a line starting with \"!\") cancels the hiding",
+		strings.Join(e.Paths, ", "))
+}
+
+// Apply writes the rules to .git/info/exclude and .ignore. It asks Git whether
+// every path is really hidden, including files that do not exist yet, and returns a
+// VisibleError if one is not. Nothing that was hidden and is still tracked becomes
+// visible on the way.
+func Apply(d *projfs.Dir, r Rules) (Warnings, error) {
+	for _, t := range r.Tracked {
+		if err := CheckName(t.Path); err != nil {
+			return nil, err
+		}
+	}
+	ours, err := ownsSearchFile(d)
+	if err != nil {
+		return nil, err
+	}
+	warnings, err := apply(d, r, ours)
+	if errors.Is(err, errForeign) {
+		// The project got its own .ignore since we looked. It must not stay hidden.
+		warnings, err = apply(d, r, false)
+	}
+	return warnings, errors.Join(err, d.StillThere())
+}
+
+func apply(d *projfs.Dir, r Rules, ours bool) (Warnings, error) {
+	var visible *VisibleError
+	if d.InGit() {
+		err := hideFromGit(d, r, ours)
+		if err != nil && (!errors.As(err, &visible) || !r.Partial) {
+			return nil, err
+		}
+	}
+	warnings, err := makeSearchable(d, r, ours)
+	if err == nil && visible != nil {
+		err = visible
+	}
+	return warnings, err
+}
+
+func makeSearchable(d *projfs.Dir, r Rules, ours bool) (Warnings, error) {
+	needed := needsSearchFile(r, d.InGit())
+	if !ours {
+		if needed {
+			return Warnings{foreign}, nil
+		}
+		return nil, nil
+	}
+	var rules []string
+	if needed {
+		var err error
+		if rules, err = searchRules(d.Path(), r, d.InGit()); err != nil {
+			return nil, err
+		}
+	}
+	err := writeSearchFile(d, rules)
+	if errors.Is(err, projfs.ErrOtherDisk) {
+		return Warnings{"search may miss tracked files, because " + err.Error()}, nil
+	}
+	return nil, err
+}
+
+// Remove takes aimd's lines out of both files.
+func Remove(d *projfs.Dir) error {
+	if d.InGit() {
+		if _, err := edit(d, projfs.Exclude, func([]string) []string { return nil }); err != nil {
+			return err
+		}
+	}
+	ours, err := ownsSearchFile(d)
+	if err != nil || !ours {
+		return err
+	}
+	if err := writeSearchFile(d, nil); err != nil && !errors.Is(err, errForeign) {
+		return err
+	}
+	return nil
+}
+
+func hideFromGit(d *projfs.Dir, r Rules, searchFileIsOurs bool) error {
+	spelled, err := gitSpelling(d.Path(), paths(r.Tracked))
+	if err != nil {
+		return err
+	}
+	var entries []string
+	for _, p := range spelled {
+		e, err := gitPattern(p)
+		if err != nil {
+			return err
+		}
+		entries = append(entries, e)
+	}
+	probes := Probes(r.Tracked)
+	if searchFileIsOurs && len(entries) > 0 {
+		entries = append(entries, "/"+searchFile)
+		probes = append(probes, searchFile)
+	}
+
+	// The old entries stay until the new ones are known to work.
+	change, err := edit(d, projfs.Exclude, func(old []string) []string {
+		return append(slices.Clone(entries), slices.DeleteFunc(slices.Clone(old), func(e string) bool { return slices.Contains(entries, e) })...)
+	})
+	if err != nil {
+		return err
+	}
+	visible, err := Check(d.Path(), probes)
+	if err != nil || (len(visible) > 0 && !r.Partial) {
+		if undoErr := change.undo(d); undoErr != nil {
+			return errors.Join(err, fmt.Errorf("undoing the change to the exclude file: %w", undoErr))
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if len(visible) == 0 || r.Partial {
+		if _, err := edit(d, projfs.Exclude, func([]string) []string { return entries }); err != nil {
+			return err
+		}
+	}
+	if len(visible) > 0 {
+		return &VisibleError{Paths: reported(visible)}
+	}
+	return nil
+}
+
+// Probes returns the paths to check for the given tracked paths. A folder is checked
+// under its name, as a folder, which matters while it does not exist, and with a
+// made-up file inside.
+func Probes(tracked []history.Tracked) []string {
+	var probes []string
+	for _, t := range tracked {
+		probes = append(probes, t.Path)
+		if t.Dir {
+			probes = append(probes, t.Path+"/", t.Path+"/"+madeUp)
+		}
+	}
+	return probes
+}
+
+// reported replaces made-up files by their folder.
+func reported(visible []string) []string {
+	var out []string
+	for _, p := range visible {
+		p = strings.TrimSuffix(strings.TrimSuffix(p, madeUp), "/")
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// change is what an edit did to a shared file.
+type change struct {
+	file          projfs.Shared
+	before, after []byte
+	old           []string // aimd's entries before
+}
+
+// edit replaces the entries in aimd's block of a shared file.
+func edit(d *projfs.Dir, file projfs.Shared, entries func(old []string) []string) (change, error) {
+	c := change{file: file}
+	err := d.EditShared(file, func(now []byte) ([]byte, error) {
+		_, old, _, _, err := splitBlock(string(now))
+		if err != nil {
+			return nil, err
+		}
+		s, err := setBlock(string(now), entries(old))
+		if err != nil {
+			return nil, err
+		}
+		c.before, c.after, c.old = now, []byte(s), old
+		if s == "" && now == nil {
+			c.after = nil
+		}
+		return c.after, nil
+	})
+	if err != nil {
+		return c, fmt.Errorf("changing aimd's lines: %w", err)
+	}
+	return c, nil
+}
+
+func (c change) undo(d *projfs.Dir) error {
+	err := d.EditShared(c.file, func(now []byte) ([]byte, error) {
+		if bytes.Equal(now, c.after) {
+			return c.before, nil
+		}
+		if bytes.Equal(now, c.before) {
+			return now, nil // done already
+		}
+		// Somebody else changed the file meanwhile: only our own lines go back.
+		s, err := setBlock(string(now), c.old)
+		return []byte(s), err
+	})
+	if err != nil {
+		return fmt.Errorf("putting back aimd's lines: %w", err)
+	}
+	return nil
+}
+
+// ownsSearchFile reports whether aimd may write the root .ignore. One that the
+// project already has is left alone, and so is one in the project's Git, even if it
+// was only deleted here: aimd's lines name private files.
+func ownsSearchFile(d *projfs.Dir) (bool, error) {
+	now, err := d.ReadShared(projfs.SearchFile)
+	if errors.Is(err, projfs.ErrNotFile) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("reading %s: %w", searchFile, err)
+	}
+	if now != nil {
+		_, _, _, found, err := splitBlock(string(now))
+		if err != nil {
+			return false, fmt.Errorf("%s: %w", searchFile, err)
+		}
+		if !found {
+			return false, nil
+		}
+	}
+	return notInGit(d)
+}
+
+func notInGit(d *projfs.Dir) (bool, error) {
+	if !d.InGit() {
+		return true, nil
+	}
+	known, err := InProjectGit(d.Path(), []history.Tracked{{Path: searchFile}})
+	return len(known) == 0, err
+}
+
+// writeSearchFile sets aimd's block in .ignore. It returns errForeign if the file
+// belongs to the project by now.
+func writeSearchFile(d *projfs.Dir, rules []string) error {
+	err := d.EditShared(projfs.SearchFile, func(now []byte) ([]byte, error) {
+		_, old, _, found, err := splitBlock(string(now))
+		if err != nil {
+			return nil, err
+		}
+		if (now == nil || !found) && len(rules) == 0 || found && slices.Equal(old, rules) {
+			return now, nil
+		}
+		if now != nil && !found {
+			return nil, errForeign
+		}
+		if ok, err := notInGit(d); err != nil || !ok {
+			return nil, errors.Join(err, errForeign)
+		}
+		s, err := setBlock(string(now), rules)
+		if err != nil || s == "" {
+			return nil, err
+		}
+		return []byte(s), nil
+	})
+	if err != nil {
+		return fmt.Errorf("%s: %w", searchFile, err)
+	}
+	return nil
+}
+
+func paths(tracked []history.Tracked) []string {
+	var out []string
+	for _, t := range tracked {
+		out = append(out, t.Path)
+	}
+	return out
+}
