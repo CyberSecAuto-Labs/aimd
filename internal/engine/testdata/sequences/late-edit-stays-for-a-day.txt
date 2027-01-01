@@ -1,0 +1,9 @@
+# An editor writes while a restore replaces the file. That edit is saved, and stays on
+# the disk for a day as well.
+edit app notes/a 0
+late app notes/a 0
+save app - 0
+hours app - 20
+save app - 0
+hours app - 20
+save app - 0
