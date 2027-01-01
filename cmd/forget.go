@@ -3,14 +3,13 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
-	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/CyberSecAuto-Labs/aimd/internal/engine"
 	"github.com/CyberSecAuto-Labs/aimd/internal/home"
-	"github.com/CyberSecAuto-Labs/aimd/internal/lock"
 	"github.com/CyberSecAuto-Labs/aimd/internal/redact"
 )
 
@@ -44,13 +43,16 @@ func (a *app) remove(e *engine.Engine, args []string) error {
 			return err
 		}
 	} else {
-		// A folder that commands refuse can still be forgotten.
+		// A folder that commands refuse can still be forgotten, but not through a copy.
 		p, _, err := e.ProjectFor(".")
 		i := slices.IndexFunc(known, func(k engine.Known) bool { return p.Key != "" && k.Key == p.Key })
 		if i < 0 {
 			return errors.Join(errors.New("this is not a project that aimd knows; run `aimd remove <project>`"), err)
 		}
 		k = known[i]
+		if errors.Is(err, engine.ErrSecondCopy) {
+			return fmt.Errorf("%w; to stop saving that one, run `aimd remove %s`", err, k.Name)
+		}
 	}
 	if a.dryRun {
 		a.ok("Would remove %s from your private store and forget it here", k.Name)
@@ -61,16 +63,18 @@ func (a *app) remove(e *engine.Engine, args []string) error {
 		return err
 	}
 	r, err := e.Forget(k.Project, true)
-	if err != nil {
-		return err //nolint:wrapcheck // says what to do
+	switch {
+	case err == nil:
+		a.ok("Removed %s", k.Name)
+	case r.Made:
+		a.ok("Took %s out of the private store on this machine", k.Name)
 	}
-	a.ok("Removed %s", k.Name)
-	if r.Project.Git {
+	if r.Shown {
 		a.warn("Git can see its files now. Check `git status` before `git add .`")
 	}
 	a.pushed(r.Push, r.PushProblem)
 	a.attention(r)
-	return nil
+	return err //nolint:wrapcheck // says what to do
 }
 
 func (a *app) resetCmd() *cobra.Command {
@@ -100,84 +104,75 @@ be undone, so you have to type its address; --yes is not enough.`,
 }
 
 func (a *app) reset(e *engine.Engine, remote bool) error {
-	known, err := e.Projects()
+	plan, err := e.PlanReset(remote)
 	if err != nil {
 		return err //nolint:wrapcheck // says what to do
 	}
-	here := slices.DeleteFunc(slices.Clone(known), func(k engine.Known) bool { return k.Root == "" })
-	if len(here) == 0 && !remote {
+	if len(plan.Projects) == 0 && !remote {
 		a.plain("No project is recorded on this machine, so there is nothing to forget")
 		return nil
 	}
-	for _, k := range here {
+	for _, k := range plan.Projects {
 		a.info("%s at %s", k.Name, k.Root)
 	}
 	if a.dryRun {
-		a.ok("Would forget %s on this machine", count(len(here), "project"))
+		a.ok("Would forget %s on this machine", count(len(plan.Projects), "project"))
 		if remote {
 			a.ok("Would empty your private repository, with its history")
 		}
 		return a.dry()
 	}
-	if running, err := lock.WatchRunning(a.store); err != nil {
-		return fmt.Errorf("looking for `aimd watch`: %w", err)
-	} else if running {
-		return errors.New("`aimd watch` is running; stop it first")
-	}
-	if yes, err := a.confirmReset(len(here), remote); err != nil || !yes {
+	if yes, err := a.confirmReset(plan); err != nil || !yes {
 		return err
 	}
-	if err := a.forgetAll(e, here); err != nil {
-		return err
-	}
-	if !remote {
-		return nil
-	}
-	if err := e.Wipe(); err != nil {
+	r, err := e.Reset(plan)
+	a.forgotten(r, len(plan.Projects))
+	if err != nil {
 		return err //nolint:wrapcheck // says what happened
 	}
-	a.ok("Emptied your private repository")
+	if n := len(r.Failed); n > 0 {
+		return fmt.Errorf("%s could not be reset; fix that and run it again", count(n, "project"))
+	}
+	if r.Emptied {
+		a.ok("Emptied your private repository")
+	}
 	return nil
 }
 
-func (a *app) confirmReset(projects int, remote bool) (bool, error) {
-	if !remote {
-		return a.mustConfirm(fmt.Sprintf("Forget %s on this machine? The files stay, and Git can see them afterwards", count(projects, "project")))
+func (a *app) confirmReset(plan engine.ResetPlan) (bool, error) {
+	if !plan.Remote {
+		return a.mustConfirm(fmt.Sprintf("Forget %s on this machine? The files stay, and Git can see them afterwards", count(len(plan.Projects), "project")))
 	}
 	c, err := home.LoadConfig(a.home)
 	if err != nil {
 		return false, fmt.Errorf("finding your private repository: %w", err)
 	}
 	address := redact.URL(c.Remote)
-	a.warn("This deletes everything in %s, for every machine and project, with all saved versions", address)
+	a.warn("This deletes everything aimd saved in %s, for every machine and project, with all saved versions", address)
 	a.prompt("Type that address to go on: ")
-	line, _ := a.in.ReadString('\n')
-	if strings.TrimSpace(line) != address {
+	if line, ok := a.typed(); !ok || line != address {
 		return false, errors.New("that is not the address; nothing was changed")
 	}
 	return true, nil
 }
 
-func (a *app) forgetAll(e *engine.Engine, here []engine.Known) error {
-	done, git := 0, false
-	for _, k := range here {
-		r, err := e.Forget(k.Project, false)
-		if err != nil {
-			a.bad("%s: %v", k.Name, err)
-			continue
-		}
-		done++
-		git = git || r.Project.Git
-		a.attention(r)
+// forgotten prints what a reset did in the projects.
+func (a *app) forgotten(r engine.ResetReport, planned int) {
+	for _, name := range slices.Sorted(maps.Keys(r.Failed)) {
+		a.bad("%s: %v", name, r.Failed[name])
 	}
-	if done > 0 {
+	shown, done := false, 0
+	for _, f := range r.Forgotten {
+		shown = shown || f.Shown
+		if r.Failed[f.Project.Name] == nil {
+			done++
+		}
+		a.attention(f)
+	}
+	if done > 0 && planned > 0 {
 		a.ok("Forgot %s on this machine. All files stay where they are", count(done, "project"))
 	}
-	if git {
+	if shown {
 		a.warn("Git can see them now. Check `git status` before `git add .`")
 	}
-	if done < len(here) {
-		return fmt.Errorf("%s could not be reset; fix that and run it again", count(len(here)-done, "project"))
-	}
-	return nil
 }

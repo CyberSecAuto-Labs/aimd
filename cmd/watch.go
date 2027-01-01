@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -134,11 +135,11 @@ func (a *app) watchSave(l *watchLog, key string) error {
 	if errors.Is(err, engine.ErrNotTracked) {
 		return nil // removed meanwhile
 	}
+	if what := changes(r.Result.Changed, r.Result.New, r.Result.Deleted); what != "" && r.Made {
+		l.print(p.Name + ": saved " + what)
+	}
 	if err != nil {
 		return err //nolint:wrapcheck // says what to do
-	}
-	if what := changes(r.Result.Changed, r.Result.New, r.Result.Deleted); what != "" {
-		l.print(p.Name + ": saved " + what)
 	}
 	push := ""
 	switch r.Push {
@@ -149,12 +150,37 @@ func (a *app) watchSave(l *watchLog, key string) error {
 	case history.Pushed, history.NothingToPush, history.NotPushed:
 	}
 	l.note("", "push", push)
+	l.attention(p.Name, r)
+	return nil
+}
+
+// attention prints what a save could not do as usual.
+func (l *watchLog) attention(name string, r engine.Report) {
 	held := ""
-	if n := len(r.Result.Held); n > 0 {
+	if n := len(r.Result.Held) + len(r.Result.Skipped); n > 0 {
 		held = files(n) + " not saved, `aimd status` says why"
 	}
-	l.note(p.Name, "held", held)
-	return nil
+	l.note(name, "held", held)
+	for about, paths := range map[string][]string{
+		"can be seen by Git, because a rule in this project's .gitignore shows it": r.Visible,
+		"is already in this project's Git, so it can't be hidden":                  r.InGit,
+	} {
+		text := ""
+		if len(paths) > 0 {
+			text = list(paths) + " " + about
+		}
+		l.note(name, about, text)
+	}
+	l.note(name, "warnings", strings.Join(r.Warnings, "; "))
+	var kept []string
+	for _, k := range r.Kept {
+		kept = append(kept, k.Where)
+	}
+	text := ""
+	if len(kept) > 0 {
+		text = "edits that came in during a restore are not saved. They are in " + list(kept)
+	}
+	l.note(name, "kept", text)
 }
 
 // watchLog prints lines with the time, and lasting problems only once.

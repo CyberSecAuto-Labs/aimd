@@ -2,6 +2,7 @@ package cmd_test
 
 import (
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -39,7 +40,8 @@ func TestTrack(t *testing.T) {
 		"⚠ notes/api.md is already in this project's Git, so it can't be hidden",
 		pushed)
 	u.Git.Write("notes/a", "3")
-	wantLines(t, u.ok("save"), "✓ Saved 1 changed", pushed)
+	wantLines(t, u.ok("save"), "✓ Saved 1 changed", pushed,
+		"⚠ notes/api.md is already in this project's Git, so it can't be hidden")
 }
 
 func TestTrackWarnsAboutOtherBranches(t *testing.T) {
@@ -160,7 +162,7 @@ func TestSecretAnswers(t *testing.T) {
 	if err := os.Symlink("a", filepath.Join(u.Git.Root, "notes/link")); err != nil {
 		t.Fatal(err)
 	}
-	wantLines(t, u.ok("save"), "✓ Everything was saved already", "  1 file is not saved, `aimd status` says why")
+	wantLines(t, u.ok("save"), "✓ Everything else was saved already", "  2 files are not saved, `aimd status` says why")
 }
 
 func TestDeletionsAsk(t *testing.T) {
@@ -211,6 +213,12 @@ func TestSavesFromElsewhereAsk(t *testing.T) {
 	wantText(t, out, pushed)
 	if remote() == before {
 		t.Error("not pushed")
+	}
+	if got := testkit.BranchFiles(t, u.Remote, u.Git.Key); !maps.Equal(got, map[string]string{"AGENTS.md": "agents 1", "notes/a": "2", "notes/b": "2"}) {
+		t.Errorf("the remote has %q", got)
+	}
+	if got := testkit.Git(t, u.Remote, "log", "-p", "main"); !strings.Contains(got, "+from the desktop") {
+		t.Errorf("the other version is gone:\n%s", got)
 	}
 	if log := u.ok("log", "notes/a"); strings.Count(log, "\n") != 3 {
 		t.Errorf("want three versions:\n%s", log)
@@ -456,13 +464,20 @@ func TestReset(t *testing.T) {
 func TestResetRemoteStillNeedsTypedURL(t *testing.T) {
 	u := tracking(t)
 	saves := func() string { return strings.TrimSpace(testkit.Git(t, u.Remote, "rev-list", "--count", "main")) }
-	before := saves()
-	if out, err := u.answer("y\n", "reset", "--remote", "--yes"); err == nil {
-		t.Errorf("--yes was enough:\n%s", out)
+	before := everything(t, u.Git.Root, u.Remote, filepath.Join(u.Home, "config"))
+	tip := testkit.Git(t, u.StoreDir(), "rev-parse", "main")
+	for _, typed := range []string{"", "\n", "y\n", u.Remote + "x\n"} {
+		if out, err := u.answer(typed, "reset", "--remote", "--yes"); err == nil {
+			t.Errorf("--yes and %q were enough:\n%s", typed, out)
+		}
 	}
-	if saves() != before || u.Git.Read(".git/info/exclude") == "" {
-		t.Error("something was changed")
+	if d := testkit.Diff(before, everything(t, u.Git.Root, u.Remote, filepath.Join(u.Home, "config"))); len(d) != 0 {
+		t.Errorf("changed:\n%s", strings.Join(d, "\n"))
 	}
+	if testkit.Git(t, u.StoreDir(), "rev-parse", "main") != tip {
+		t.Error("the store was changed")
+	}
+	gitAdds(t, u, "src/main.go")
 	out, err := u.answer(u.Remote+"\n", "reset", "--remote")
 	if err != nil {
 		t.Fatal(err)

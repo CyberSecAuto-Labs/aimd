@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -42,6 +43,7 @@ func (a *app) track(e *engine.Engine, args []string) error {
 	}
 	r, err := e.Track(args)
 	if err != nil {
+		a.partly(r)
 		return err //nolint:wrapcheck // says what to do
 	}
 	i := slices.IndexFunc(before, func(k engine.Known) bool { return k.Key == r.Project.Key })
@@ -126,21 +128,32 @@ tracked.`,
 			if err != nil {
 				return err
 			}
-			r, err := e.Untrack(args[0])
-			if err != nil {
-				return err //nolint:wrapcheck // says what to do
-			}
-			_, rel, err := e.Locate(args[0])
-			if err != nil {
-				return err //nolint:wrapcheck // says what to do
-			}
-			if rel == "" {
-				rel = r.Project.Name
-			}
-			a.untracked(r, rel, isFolder(filepath.Join(r.Project.Root, rel)) || rel == r.Project.Name)
-			return nil
+			return a.untrack(e, args[0])
 		},
 	})
+}
+
+func (a *app) untrack(e *engine.Engine, given string) error {
+	p, rel, err := e.Locate(given)
+	if err != nil {
+		return err //nolint:wrapcheck // says what to do
+	}
+	name, folder := rel, isFolder(filepath.Join(p.Root, rel))
+	if rel == "" {
+		name = p.Name
+		if !a.dryRun {
+			if yes, err := a.mustConfirm(fmt.Sprintf("Stop saving everything in %s? The files stay here, and saved versions stay in history", name)); err != nil || !yes {
+				return err
+			}
+		}
+	}
+	r, err := e.Untrack(given)
+	if err == nil || r.Made {
+		a.untracked(r, name, folder)
+	} else {
+		a.partly(r)
+	}
+	return err //nolint:wrapcheck // says what to do
 }
 
 func (a *app) untracked(r engine.Report, rel string, folder bool) {

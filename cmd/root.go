@@ -118,6 +118,9 @@ func (a *app) prepare() (err error) {
 	if a.store == "" {
 		a.store = filepath.Join(a.home, "store")
 	}
+	if a.store, err = home.Abs(a.store); err != nil {
+		return fmt.Errorf("finding the private store: %w", err)
+	}
 	return nil
 }
 
@@ -148,16 +151,21 @@ func (a *app) open() (*engine.Engine, error) {
 
 // openToWrite returns an engine for commands that change something.
 func (a *app) openToWrite() (*engine.Engine, error) {
-	if !a.dryRun {
-		if err := home.Tighten(a.home, a.store); err != nil {
-			return nil, fmt.Errorf("protecting your files: %w", err)
-		}
-	}
 	e, err := a.open()
-	if err == nil && (a.Terminal || a.yes) {
+	if err != nil {
+		return nil, err
+	}
+	// A dry run asks nothing, but --yes answers all the same.
+	if a.yes || a.Terminal && !a.dryRun {
 		e.Ask = asker{a}
 	}
-	return e, err
+	if a.dryRun {
+		return e, nil
+	}
+	if err := home.Tighten(a.home, a.store); err != nil {
+		return nil, fmt.Errorf("protecting your files: %w", err)
+	}
+	return e, nil
 }
 
 // syncCmd points at the command that took over.
