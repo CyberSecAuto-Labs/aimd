@@ -10,6 +10,7 @@ import (
 
 	"github.com/CyberSecAuto-Labs/aimd/internal/home"
 	"github.com/CyberSecAuto-Labs/aimd/internal/service"
+	"github.com/CyberSecAuto-Labs/aimd/internal/testkit"
 )
 
 // The stand-ins behave like launchctl and systemctl, with a program that says at once
@@ -182,6 +183,58 @@ func TestServiceBeforeInit(t *testing.T) {
 	u.started(t, s, false)
 }
 
+// What can be known before the start is said then, and a service that runs goes on.
+func TestServiceStartLooksFirst(t *testing.T) {
+	u, _, s := withManager(t)
+	record := filepath.Join(u.Home, "record.json")
+	good, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(record, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := u.run("service", "start")
+	mustNotWork(t, out, err, "record.json")
+	u.started(t, s, false)
+	if err := os.WriteFile(record, good, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	u.ok("service", "start")
+	path := os.Getenv("PATH")
+	t.Setenv("PATH", path+":/a\nb")
+	out, err = u.run("service", "start")
+	mustNotWork(t, out, err, "not text")
+	t.Setenv("PATH", path)
+	wantText(t, u.ok("service", "status"), "✓ aimd saves your projects in the background")
+}
+
+// The system can have an AIMD_HOME of its own, for another store.
+func TestServiceNamesItsFolder(t *testing.T) {
+	u, _, _ := withManager(t)
+	usual := filepath.Join(os.Getenv("HOME"), ".aimd")
+	if err := os.Rename(u.Home, usual); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AIMD_HOME", "")
+	wantText(t, u.ok("service", "start", "--dry-run"), "AIMD_HOME", usual)
+}
+
+func TestStopTellsThatTheLastSaveFailed(t *testing.T) {
+	u, _, s := withManager(t)
+	u.ok("service", "start")
+	b := startService(u, "--service")
+	b.rounds(1)
+	store := &testkit.Folder{T: t, Root: u.StoreDir()}
+	store.Write(".git/refs/heads/main.lock/x", "")
+	u.Git.Write("AGENTS.md", "the last edit")
+	if err := b.stop(); err == nil {
+		t.Fatal("the last save worked")
+	}
+	wantText(t, u.ok("service", "stop"), "✓ The service is off", "⚠ Its last save failed", "aimd save --all")
+	u.started(t, s, false)
+}
+
 func TestReadyIsWrittenOnlyByTheService(t *testing.T) {
 	u := tracking(t)
 	startService(u).rounds(1)
@@ -245,6 +298,59 @@ func TestNewVersionTakesOver(t *testing.T) {
 	if got := u.Saved(u.Git)["AGENTS.md"]; got != "just before" {
 		t.Errorf("the last edit was not saved: %q", got)
 	}
+}
+
+func TestUpgradesThatTakeTheirTime(t *testing.T) {
+	ended := func(s *background) bool { return strings.Contains(s.out.String(), "starting that one") }
+	refused := func(s *background) func() bool {
+		return func() bool { return strings.Contains(s.out.String(), "does not start") }
+	}
+	start := func(t *testing.T, version string) (*background, string) {
+		t.Helper()
+		u := tracking(t)
+		link := filepath.Join(t.TempDir(), "aimd")
+		if version != "" {
+			install(t, link, version, "echo aimd "+version)
+		}
+		s := startServiceWith(u, link)
+		s.rounds(1)
+		return s, link
+	}
+	t.Run("one that cannot be a service", func(t *testing.T) {
+		s, link := start(t, "1")
+		install(t, link, "0", `case "$*" in *--service*) echo "aimd: unknown flag" >&2; exit 1;; esac; echo aimd 0`)
+		waitFor(t, "refusal", s.out, refused(s))
+		s.rounds(1)
+		if ended(s) {
+			t.Errorf("it ended for a version that cannot go on:\n%s", s.out)
+		}
+	})
+	t.Run("gone again after it was tried", func(t *testing.T) {
+		s, link := start(t, "1")
+		install(t, link, "2", `rm "`+link+`"; echo aimd 2`)
+		waitFor(t, "try", s.out, func() bool { _, err := os.Lstat(link); return err != nil })
+		s.rounds(2)
+		if ended(s) {
+			t.Errorf("it ended, and there is nothing to start:\n%s", s.out)
+		}
+	})
+	t.Run("allowed to run later", func(t *testing.T) {
+		s, link := start(t, "1")
+		install(t, link, "2", "echo aimd 2")
+		if err := os.Chmod(link, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "refusal", s.out, refused(s))
+		if err := os.Chmod(link, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "end", s.out, func() bool { return ended(s) })
+	})
+	t.Run("missing at the start", func(t *testing.T) {
+		s, link := start(t, "")
+		install(t, link, "2", "echo aimd 2")
+		waitFor(t, "end", s.out, func() bool { return ended(s) })
+	})
 }
 
 // A terminal is the user's own. It goes on with the version they started.

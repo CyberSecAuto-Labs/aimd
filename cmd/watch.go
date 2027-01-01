@@ -103,6 +103,10 @@ func (a *app) watch(ctx context.Context, as asService) error {
 	err = w.Run(ctx)
 	l.print("stopped")
 	if err != nil {
+		if as.on { // `aimd service stop` tells the user
+			now := home.Running{PID: os.Getpid(), Version: buildInfo.version, Unsaved: oneLine(err.Error())}
+			err = errors.Join(err, now.Save(a.home))
+		}
 		return fmt.Errorf("some changes are not saved: %w", err)
 	}
 	return nil

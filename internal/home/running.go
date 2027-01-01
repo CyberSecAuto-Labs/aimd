@@ -12,6 +12,8 @@ import (
 type Running struct {
 	PID     int    `json:"pid"`
 	Version string `json:"version"`
+	// Unsaved is why its last save failed, once it has ended.
+	Unsaved string `json:"unsaved,omitempty"`
 }
 
 func runningPath(dir string) string { return filepath.Join(dir, "service.json") }
