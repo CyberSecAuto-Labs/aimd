@@ -332,6 +332,40 @@ func TestResetWithATerminalAsWell(t *testing.T) {
 	gitAdds(t, u, "src/main.go")
 }
 
+func TestResetAndAnUnusualService(t *testing.T) {
+	u, dir, s := withManager(t)
+	// It runs, but its definition is gone.
+	u.ok("service", "start")
+	if err := os.Remove(s.Path()); err != nil {
+		t.Fatal(err)
+	}
+	wantText(t, u.ok("reset", "--dry-run"), "Would stop the background service")
+	// Somebody else wrote it: nothing is asked, and nothing changes.
+	if err := os.WriteFile(s.Path(), []byte("mine"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := u.answer("y\n", "reset")
+	mustNotWork(t, out, err, s.Path()+" was not written by aimd", "aimd service stop")
+	if b, err := os.ReadFile(s.Path()); err != nil || string(b) != "mine" {
+		t.Errorf("the definition is %q, %v", b, err)
+	}
+	gitAdds(t, u, "src/main.go")
+	if err := os.Remove(s.Path()); err != nil {
+		t.Fatal(err)
+	}
+	wantText(t, u.ok("reset", "--yes"), "✓ The background service is off", "✓ Forgot 1 project")
+	u.started(t, s, false)
+
+	// The system does not say whether there is one.
+	u.Track(u.Git, "AGENTS.md")
+	for _, name := range []string{"launchctl", "systemctl"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\necho 'no answer' >&2; exit 1\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantText(t, u.ok("reset", "--yes"), "✓ Forgot 1 project")
+}
+
 func TestDoctorAndTheService(t *testing.T) {
 	u, dir, s := withManager(t)
 	if out := u.ok("doctor"); strings.Contains(out, "service") {

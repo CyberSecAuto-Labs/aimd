@@ -108,7 +108,13 @@ branches there, and the stores of your other machines, keep what they have.`,
 func (a *app) reset(e *engine.Engine, remote bool) error {
 	s, on, err := a.serviceOn()
 	if err != nil {
-		return err
+		a.warn("aimd cannot tell whether its background service is on: %s", oneLine(err.Error()))
+	} else if on {
+		if exists, ours, err := s.Ours(); err != nil {
+			return err //nolint:wrapcheck // says what happened
+		} else if exists && !ours {
+			return fmt.Errorf("%s was not written by aimd; run `aimd service stop` first", s.Path())
+		}
 	}
 	plan, err := e.PlanReset(remote, on)
 	if err != nil {
@@ -163,15 +169,12 @@ func (a *app) serviceOn() (*service.Service, bool, error) {
 		return nil, false, err //nolint:wrapcheck // says what happened
 	}
 	st, err := s.State()
-	return s, st.Installed || st.Running, err //nolint:wrapcheck // says what happened
+	return s, err == nil && (st.Installed || st.Running), err //nolint:wrapcheck // says what happened
 }
 
 // stopFor stops the service for a reset. Its last save may have changed what the user
 // was asked about. That makes no difference as long as nothing is emptied.
 func (a *app) stopFor(e *engine.Engine, s *service.Service, plan engine.ResetPlan) (engine.ResetPlan, error) {
-	if _, ours, err := s.Ours(); err != nil || !ours {
-		return plan, errors.Join(fmt.Errorf("%s was not written by aimd; run `aimd service stop` first", s.Path()), err)
-	}
 	if err := a.turnOff(s); err != nil {
 		return plan, err
 	}
