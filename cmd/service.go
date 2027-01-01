@@ -44,8 +44,12 @@ After an upgrade of aimd, the service changes to the new version by itself.`,
 }
 
 func (a *app) serviceStart() error {
-	if _, err := a.openToWrite(); err != nil {
+	e, err := a.openToWrite()
+	if err != nil {
 		return err
+	}
+	if _, err := e.Projects(); err != nil {
+		return err //nolint:wrapcheck // says what to do
 	}
 	s, err := service.For(a.home)
 	if err != nil {
@@ -62,9 +66,6 @@ func (a *app) serviceStart() error {
 	}
 	if yes, err := a.mayReplace(s); err != nil || !yes {
 		return err
-	}
-	if err := home.ForgetRunning(a.home); err != nil {
-		return err //nolint:wrapcheck // says what happened
 	}
 	if err := s.Start(d); err != nil {
 		return fmt.Errorf("starting the service: %w", err)
@@ -84,18 +85,16 @@ func (a *app) definition(s *service.Service) (service.Definition, error) {
 		return service.Definition{}, err
 	}
 	d := service.Definition{Program: program, Args: []string{"watch", "--service"}, Log: s.LogPath(),
-		// The system's own PATH is short. Git or its sign-in helpers may not be on it.
-		Env: map[string]string{"PATH": os.Getenv("PATH")}}
-	if dir := os.Getenv("AIMD_HOME"); dir != "" {
-		d.Env["AIMD_HOME"] = a.home
-	}
+		// The system's own PATH is short. Git or its sign-in helpers may not be on it. It
+		// may also have another AIMD_HOME.
+		Env: map[string]string{"PATH": os.Getenv("PATH"), "AIMD_HOME": a.home}}
 	if d.Log != "" {
 		d.Args = append(d.Args, "--log", d.Log)
 	}
 	if a.store != filepath.Join(a.home, "store") {
 		d.Args = append(d.Args, "--store", a.store)
 	}
-	return d, nil
+	return d, s.Check(d) //nolint:wrapcheck // says what is wrong
 }
 
 // program returns the path of aimd as the user's shell finds it. Package managers keep
@@ -200,9 +199,13 @@ func (a *app) serviceStop() error {
 	return nil
 }
 
+// turnOff stops the service and says if its last save failed.
 func (a *app) turnOff(s *service.Service) error {
 	if err := s.Stop(); err != nil {
 		return fmt.Errorf("stopping the service: %w", err)
+	}
+	if last, err := home.LoadRunning(a.home); err == nil && last.Unsaved != "" {
+		a.warn("Its last save failed: %s. Run `aimd save --all`", last.Unsaved)
 	}
 	return home.ForgetRunning(a.home) //nolint:wrapcheck // says what happened
 }

@@ -162,6 +162,50 @@ func TestProgramThatSystemdCannotRun(t *testing.T) {
 	}
 }
 
+// Without an answer from the system, nothing is known, least of all that it is off.
+func TestLaunchdGivesNoAnswer(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	deaf := filepath.Join(t.TempDir(), "deaf")
+	standIn(t, "launchctl", `[ ! -f '`+deaf+`' ] || { echo "not permitted" >&2; exit 1; }; `+fakeLaunchctl)
+	s, err := on("darwin", "/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(example); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(deaf, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := s.State(); err == nil {
+		t.Errorf("state = %+v", st)
+	}
+	if err := s.Stop(); err == nil {
+		t.Error("it says that the service is off")
+	}
+	if _, err := os.Stat(s.Path()); err != nil {
+		t.Errorf("the definition of a service that runs is gone: %v", err)
+	}
+}
+
+// A link to something that is not there now is still somebody's.
+func TestDanglingLinkIsNotOurs(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	s, err := on("darwin", "/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(s.Path()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/not/there", s.Path()); err != nil {
+		t.Fatal(err)
+	}
+	if exists, ours, err := s.Ours(); !exists || ours || err != nil {
+		t.Errorf("exists %v, ours %v, %v", exists, ours, err)
+	}
+}
+
 func TestNames(t *testing.T) {
 	user := t.TempDir()
 	t.Setenv("HOME", user)
