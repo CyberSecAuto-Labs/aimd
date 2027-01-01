@@ -122,6 +122,7 @@ func (s *session) preview(info history.Info) (r Report, err error) {
 
 // commit records files as the last save of the project.
 func (s *session) commit(info history.Info, files history.Tree, verb string) (made bool, err error) {
+	before := s.info
 	change := history.Change{Parent: s.head, Key: s.p.Key, Info: info, Files: files, Verb: verb, Machine: s.e.Machine}
 	at, made, err := s.e.Store.Commit(change)
 	if err == nil && !made && verb != backupVerb && s.replaced {
@@ -138,8 +139,15 @@ func (s *session) commit(info history.Info, files history.Tree, verb string) (ma
 	} else if made {
 		s.replaced = true
 	}
+	if !slices.Equal(before.Tracked, info.Tracked) || !slices.Equal(before.Except, info.Except) {
+		s.e.tellWatcher()
+	}
 	return made, s.e.step("committed")
 }
+
+// tellWatcher lets a running `aimd watch` know that it has something else to watch. If
+// that fails, the watcher finds out a little later by itself.
+func (e *Engine) tellWatcher() { _ = home.NoteChange(e.Home) }
 
 // recheck makes sure that the project and what git sees of it are still what they
 // were before the files were read, which can take a while.
@@ -241,6 +249,7 @@ func (s *session) remember(answers map[string]home.Answer) error {
 	if s.record.Projects[s.p.Key] == place && maps.Equal(s.record.Answers[s.p.Key], answers) {
 		return nil
 	}
+	moved := s.record.Projects[s.p.Key].Path != place.Path
 	s.record.Projects[s.p.Key] = place
 	delete(s.record.Answers, s.p.Key)
 	if len(answers) > 0 {
@@ -248,6 +257,9 @@ func (s *session) remember(answers map[string]home.Answer) error {
 	}
 	if err := s.record.Save(s.e.Home); err != nil {
 		return fmt.Errorf("remembering your answers: %w", err)
+	}
+	if moved {
+		s.e.tellWatcher()
 	}
 	return nil
 }
