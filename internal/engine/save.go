@@ -81,6 +81,7 @@ func (s *session) save(info history.Info, verb string, partial bool) (Report, er
 	r.Result, err = capture.Scan(capture.Input{
 		Dir: s.dir, Info: info, Last: s.last, Answers: s.record.Answers[s.p.Key],
 		Ask: s.e.Ask, Write: s.e.Store.WriteBlob, Step: s.e.Step,
+		Unrestored: s.record.Projects[s.p.Key].Unrestored,
 	})
 	if err != nil {
 		return r, fmt.Errorf("reading the tracked files: %w", err)
@@ -92,7 +93,8 @@ func (s *session) save(info history.Info, verb string, partial bool) (Report, er
 		return r, err
 	}
 	// Answers must not be lost if the commit is the last thing that happens.
-	if err := s.remember(r.Result.Answers); err != nil {
+	unrestored := s.record.Projects[s.p.Key].Unrestored && slices.Contains(slices.Collect(maps.Values(r.Result.Held)), capture.Deleted)
+	if err := s.rememberPlace(unrestored, r.Result.Answers); err != nil {
 		return r, err
 	}
 	if err := s.e.step("commit"); err != nil {
@@ -244,12 +246,16 @@ func hasDot(p string) bool { return strings.HasPrefix(p, ".") || strings.Contain
 
 // remember writes down where the project is and the answers about its secrets.
 func (s *session) remember(answers map[string]home.Answer) error {
+	return s.rememberPlace(s.record.Projects[s.p.Key].Unrestored, answers)
+}
+
+func (s *session) rememberPlace(unrestored bool, answers map[string]home.Answer) error {
 	dev, ino := s.dir.ID()
-	place := home.Place{Path: s.p.Root, Dev: dev, Ino: ino, Git: s.p.Git}
+	place := home.Place{Path: s.p.Root, Dev: dev, Ino: ino, Git: s.p.Git, Unrestored: unrestored}
 	if s.record.Projects[s.p.Key] == place && maps.Equal(s.record.Answers[s.p.Key], answers) {
 		return nil
 	}
-	moved := s.record.Projects[s.p.Key].Path != place.Path
+	moved := s.record.Projects[s.p.Key] != place
 	s.record.Projects[s.p.Key] = place
 	delete(s.record.Answers, s.p.Key)
 	if len(answers) > 0 {

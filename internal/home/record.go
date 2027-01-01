@@ -25,6 +25,9 @@ type Place struct {
 	Dev  uint64 `json:"dev"`
 	Ino  uint64 `json:"ino"`
 	Git  bool   `json:"git"`
+	// Unrestored means that the project was put into another folder, and that saved
+	// files are still missing there. They were not deleted by anybody.
+	Unrestored bool `json:"unrestored,omitempty"`
 }
 
 // Answer is the reply to "this looks like a secret, save it?".

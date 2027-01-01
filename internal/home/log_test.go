@@ -21,9 +21,6 @@ func read(t *testing.T, path string) string {
 // Whoever started aimd holds the log open, and goes on writing to the same file.
 func TestTrimLog(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "aimd.log")
-	if err := home.TrimLog(path, 10); err != nil {
-		t.Errorf("without a log: %v", err)
-	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		t.Fatal(err)
@@ -33,11 +30,14 @@ func TestTrimLog(t *testing.T) {
 		if _, err := f.WriteString(s); err != nil {
 			t.Fatal(err)
 		}
-		if err := home.TrimLog(path, 10); err != nil {
+		if err := home.TrimLog(f, path, 10); err != nil {
 			t.Fatal(err)
 		}
 	}
 	write("0123456789")
+	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("others can read the log: %v, %v", fi.Mode(), err)
+	}
 	if got := read(t, path); got != "0123456789" {
 		t.Errorf("at the limit it has %q", got)
 	}
@@ -58,19 +58,41 @@ func TestTrimLog(t *testing.T) {
 	}
 }
 
-func TestTrimLogOnlyTouchesFiles(t *testing.T) {
+// Only the file that this process writes to is a log.
+func TestTrimLogTouchesNothingElse(t *testing.T) {
 	dir := t.TempDir()
-	target, link := filepath.Join(dir, "notes"), filepath.Join(dir, "log")
-	if err := os.WriteFile(target, []byte("long enough to be trimmed"), 0o600); err != nil {
+	notes, link, older := filepath.Join(dir, "notes"), filepath.Join(dir, "link"), filepath.Join(dir, "notes.1")
+	for _, p := range []string{notes, older} {
+		if err := os.WriteFile(p, []byte("long enough to be trimmed"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(notes, link); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(target, link); err != nil {
+	log, err := os.Create(filepath.Join(dir, "log"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := home.TrimLog(link, 1); err == nil {
-		t.Error("a link was accepted")
+	defer func() { _ = log.Close() }()
+	mine, err := os.OpenFile(notes, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := read(t, target); got != "long enough to be trimmed" {
-		t.Errorf("the file behind the link has %q", got)
+	defer func() { _ = mine.Close() }()
+	for what, try := range map[string]func() error{
+		"another file": func() error { return home.TrimLog(log, notes, 1) },
+		"a link":       func() error { return home.TrimLog(mine, link, 1) },
+		"nothing":      func() error { return home.TrimLog(log, filepath.Join(dir, "x"), 1) },
+		"a folder":     func() error { return home.TrimLog(log, dir, 1) },
+	} {
+		if err := try(); err == nil {
+			t.Errorf("%s was accepted", what)
+		}
+	}
+	for _, p := range []string{notes, older} {
+		if got := read(t, p); got != "long enough to be trimmed" {
+			t.Errorf("%s has %q", p, got)
+		}
 	}
 }

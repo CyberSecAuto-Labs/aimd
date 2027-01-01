@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"slices"
@@ -73,9 +74,11 @@ func (a *app) watch(ctx context.Context, as asService) error {
 	}
 	defer func() { _ = presence.Release() }()
 
-	l := &watchLog{a: a, file: as.log, last: map[string]string{}}
+	l := &watchLog{a: a, file: as.log, last: map[string]string{}, names: map[string]string{}}
 	if as.on {
-		l.alerts = newAlerts(a)
+		l.alerts = newAlerts(a, func(err error) { l.note("", "", "notify", "no notification could be shown: "+oneLine(err.Error())) })
+		l.out = a.outFile()
+		go l.alerts.deliver(ctx)
 	}
 	quiet := cmp.Or(a.Quiet, time.Minute)
 	w, err := watcher.New(watcher.Config{
@@ -118,9 +121,11 @@ func (a *app) quietEngine() (*engine.Engine, error) {
 func (a *app) targets(l *watchLog) ([]watcher.Target, error) {
 	e, err := a.quietEngine()
 	if err != nil {
+		l.alerts.failing("", "", err)
 		return nil, err
 	}
 	known, err := e.Projects()
+	l.alerts.failing("", "", err)
 	if err != nil {
 		return nil, err //nolint:wrapcheck // says what to do
 	}
@@ -129,6 +134,7 @@ func (a *app) targets(l *watchLog) ([]watcher.Target, error) {
 		if k.Root == "" {
 			continue
 		}
+		l.name(k.Key, k.Name)
 		problem := ""
 		if k.Problem != nil {
 			problem = "not watched: " + k.Problem.Error()
@@ -136,40 +142,57 @@ func (a *app) targets(l *watchLog) ([]watcher.Target, error) {
 			targets = append(targets, watcher.Target{Key: k.Key, Root: k.Root, Tracked: k.Tracked, Except: k.Except})
 		}
 		if k.Problem != nil {
-			l.alerts.failing(k.Name, k.Problem)
+			l.alerts.failing(k.Key, k.Name, k.Problem)
 		}
-		l.note(k.Name, "project", problem)
+		l.note(k.Key, k.Name, "project", problem)
 	}
 	return targets, nil
 }
 
+// watchSave saves one project, and notes whether that worked.
 func (a *app) watchSave(l *watchLog, key string) error {
+	r, err := a.saveQuietly(l, key)
+	problem := err
+	for _, reasons := range []map[string]capture.Reason{r.Result.Held, r.Result.Skipped} {
+		for _, why := range reasons {
+			if problem == nil && (why == capture.Unreadable || why == capture.Changing) {
+				problem = errors.New("a file cannot be read")
+			}
+		}
+	}
+	l.alerts.failing(key, l.name(key, ""), problem)
+	return err
+}
+
+func (a *app) saveQuietly(l *watchLog, key string) (r engine.Report, err error) {
 	e, err := a.quietEngine()
 	if err != nil {
-		return err
+		return r, err
 	}
 	record, err := home.LoadRecord(a.home)
 	if err != nil {
-		return fmt.Errorf("finding the project: %w", err)
+		return r, fmt.Errorf("finding the project: %w", err)
 	}
 	place, ok := record.Projects[key]
 	if !ok {
-		return nil // forgotten meanwhile
+		return r, nil // forgotten meanwhile
 	}
 	p, _, err := e.ProjectFor(place.Path)
 	if err != nil {
-		return err //nolint:wrapcheck // says what to do
+		return r, err //nolint:wrapcheck // says what to do
 	}
-	r, err := e.Save(p, "save")
+	r, err = e.Save(p, "save")
 	if errors.Is(err, engine.ErrNotTracked) {
-		return nil // removed meanwhile
+		return engine.Report{}, nil // removed meanwhile
 	}
-	l.alerts.failing(p.Name, err)
+	if r.Result.Files != nil { // otherwise nobody knows more than before
+		l.attention(p, r)
+	}
 	if what := changes(r.Result.Changed, r.Result.New, r.Result.Deleted); what != "" && r.Made {
 		l.print(p.Name + ": saved " + what)
 	}
 	if err != nil {
-		return err //nolint:wrapcheck // says what to do
+		return r, err //nolint:wrapcheck // says what to do
 	}
 	push := ""
 	switch r.Push {
@@ -179,20 +202,19 @@ func (a *app) watchSave(l *watchLog, key string) error {
 		push = "not pushed: your private store has saves this machine doesn't know. Run `aimd save` in a terminal to decide"
 	case history.Pushed, history.NothingToPush, history.NotPushed:
 	}
-	l.note("", "push", push)
+	l.note("", "", "push", push)
 	l.pushAlerts(e, r.Push)
-	l.attention(p.Name, r)
-	return nil
+	return r, nil
 }
 
 // attention prints what a save could not do as usual.
-func (l *watchLog) attention(name string, r engine.Report) {
+func (l *watchLog) attention(p engine.Project, r engine.Report) {
 	held := ""
 	if n := len(r.Result.Held) + len(r.Result.Skipped); n > 0 {
 		held = files(n) + " not saved, `aimd status` says why"
 	}
-	l.note(name, "held", held)
-	l.fileAlerts(name, r)
+	l.note(p.Key, p.Name, "held", held)
+	l.fileAlerts(p, r)
 	for about, paths := range map[string][]string{
 		"can be seen by Git, because a rule in this project's .gitignore shows it": r.Visible,
 		"is already in this project's Git, so it can't be hidden":                  r.InGit,
@@ -201,9 +223,9 @@ func (l *watchLog) attention(name string, r engine.Report) {
 		if len(paths) > 0 {
 			text = list(paths) + " " + about
 		}
-		l.note(name, about, text)
+		l.note(p.Key, p.Name, about, text)
 	}
-	l.note(name, "warnings", strings.Join(r.Warnings, "; "))
+	l.note(p.Key, p.Name, "warnings", strings.Join(r.Warnings, "; "))
 	var kept []string
 	for _, k := range r.Kept {
 		kept = append(kept, k.Where)
@@ -212,20 +234,20 @@ func (l *watchLog) attention(name string, r engine.Report) {
 	if len(kept) > 0 {
 		text = "edits that came in during a restore are not saved. They are in " + list(kept)
 	}
-	l.note(name, "kept", text)
+	l.note(p.Key, p.Name, "kept", text)
 }
 
 // fileAlerts shows what the user has to decide or repair in a project.
-func (l *watchLog) fileAlerts(name string, r engine.Report) {
+func (l *watchLog) fileAlerts(p engine.Project, r engine.Report) {
 	var ask []string
-	for p, why := range r.Result.Held {
+	for path, why := range r.Result.Held {
 		if why == capture.Deleted || why == capture.LikelySecret {
-			ask = append(ask, p)
+			ask = append(ask, path)
 		}
 	}
 	need := map[bool]string{true: "needs", false: "need"}[len(ask) == 1]
-	l.alerts.about("held "+name, fmt.Sprintf("%s: %s %s an answer. Run `aimd save` there", name, files(len(ask)), need), ask...)
-	l.alerts.about("seen "+name, name+": Git can see a private file. Run `aimd status` there", slices.Concat(r.Visible, r.InGit)...)
+	l.alerts.about("held "+p.Key, fmt.Sprintf("%s: %s %s an answer. Run `aimd save` there", p.Name, files(len(ask)), need), ask...)
+	l.alerts.about("seen "+p.Key, p.Name+": Git can see a private file. Run `aimd status` there", slices.Concat(r.Visible, r.InGit)...)
 }
 
 // pushAlerts shows that saves stay on this machine. Being offline is normal, unless it
@@ -239,7 +261,12 @@ func (l *watchLog) pushAlerts(e *engine.Engine, state history.PushState) {
 	case history.UnknownSaves:
 		l.alerts.about(unknown, "Saves are not pushed, because another machine saved something. Run `aimd save` to decide", "it")
 	case history.Offline, history.Rejected:
-		if since, err := e.Store.PendingSince(); err == nil && !since.IsZero() && l.a.Now().Sub(since) >= unpushedLimit {
+		since, err := e.Store.PendingSince()
+		switch {
+		case err != nil:
+		case since.IsZero() || l.a.Now().Sub(since) < unpushedLimit:
+			l.alerts.about(waiting, "")
+		default:
 			l.alerts.about(waiting, "Nothing could be pushed for a day. Run `aimd save` to see why", "it")
 		}
 	case history.NotPushed:
@@ -249,26 +276,37 @@ func (l *watchLog) pushAlerts(e *engine.Engine, state history.PushState) {
 // watchLog prints lines with the time, and lasting problems only once.
 type watchLog struct {
 	a      *app
-	file   string  // where the lines end up, "" if that is not known
-	alerts *alerts // nil in a terminal
-	mu     sync.Mutex
-	last   map[string]string
+	file   string   // where the lines end up, "" if that is not known
+	out    *os.File // the same file, as the system opened it
+	alerts *alerts  // nil in a terminal
+
+	mu    sync.Mutex
+	last  map[string]string
+	names map[string]string // of the projects, by key
+	trim  string            // why the log could not be kept small
 }
 
 func (l *watchLog) print(s string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.file != "" {
-		_ = home.TrimLog(l.file, logLimit)
+	line := func(s string) {
+		_, _ = fmt.Fprintln(l.a.Out, time.Now().Format("15:04:05")+" "+output.Line(s))
 	}
-	_, _ = fmt.Fprintln(l.a.Out, time.Now().Format("15:04:05")+" "+output.Line(s))
+	if l.file != "" && l.out != nil {
+		if err := home.TrimLog(l.out, l.file, logLimit); err != nil && err.Error() != l.trim {
+			l.trim = err.Error()
+			line("keeping this log small: " + l.trim)
+		}
+	}
+	line(s)
 }
 
-// note prints text when it differs from the last one about the same thing.
-func (l *watchLog) note(name, about, text string) {
+// note prints text when it differs from the last one about the same thing. Two projects
+// can have the same name, so the key tells them apart.
+func (l *watchLog) note(key, name, about, text string) {
 	l.mu.Lock()
-	same := l.last[about+" "+name] == text
-	l.last[about+" "+name] = text
+	same := l.last[about+" "+key] == text
+	l.last[about+" "+key] = text
 	l.mu.Unlock()
 	if same || text == "" {
 		return
@@ -277,4 +315,24 @@ func (l *watchLog) note(name, about, text string) {
 		text = name + ": " + text
 	}
 	l.print(text)
+}
+
+// name remembers the name of a project, or returns the one it had last.
+func (l *watchLog) name(key, name string) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if name != "" {
+		l.names[key] = name
+	}
+	return cmp.Or(l.names[key], key)
+}
+
+// outFile is the file that the output goes to, nil if it is something else.
+func (a *app) outFile() *os.File {
+	w := a.Out
+	if u, ok := w.(interface{ Unwrap() io.Writer }); ok {
+		w = u.Unwrap()
+	}
+	f, _ := w.(*os.File)
+	return f
 }

@@ -117,7 +117,7 @@ func (s *scan) deletions(gone []string, fresh map[history.File]int, l listing) (
 			}
 		}
 	}
-	if missing <= 1 && !empty {
+	if missing <= 1 && !empty && (missing == 0 || !s.in.Unrestored) {
 		return nil
 	}
 	paths := slices.Sorted(maps.Keys(question))
