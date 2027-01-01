@@ -114,8 +114,6 @@ aimd watch
 
 `aimd status` shows what is not saved yet, and `aimd doctor` checks that everything works.
 
-**Upgrading from `v0.1.0-alpha.12` or older?** Those versions replaced your files with symlinks, and the new one needs a new, empty repository. Follow [these steps](docs/upgrading.md), which keep your files hidden from Git all the time. Do not run `aimd reset` with the old version: it shows your files to Git.
-
 ## How it works
 
 ```mermaid
