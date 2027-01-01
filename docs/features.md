@@ -213,7 +213,9 @@ It runs [`aimd watch`](#aimd-watch), which says when files are saved. The system
 
 Each problem is shown once. A notification names the project, never a file. macOS shows it under the name "Script Editor", because aimd is not an app. Linux needs the program `notify-send`; without it, only the log and `aimd status` tell you.
 
-**Upgrades.** A minute or two after an upgrade of aimd, the service changes to the new version by itself. If that one does not start, it goes on with the old one.
+**Upgrades.** A minute or two after an upgrade of aimd, the service changes to the new version by itself. Before that, the new version has to show that it can work with your store and your projects. If it cannot, the service goes on with the old one and tries again later.
+
+**What was not saved.** `aimd service stop` names the projects whose last changes could not be saved, for example because a file cannot be read. `aimd service status` says so if the service runs, but cannot save anything.
 
 **Passwords.** The service cannot type one. If Git needs one to push, saves stay on this machine until you run `aimd save` in a terminal.
 
