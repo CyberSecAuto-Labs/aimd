@@ -120,6 +120,9 @@ func (s *Service) Ours() (exists, ours bool, err error) {
 func (s *Service) read() ([]byte, error) {
 	b, err := os.ReadFile(s.path)
 	if errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Lstat(s.path); err == nil {
+			return []byte{}, nil // a link to nowhere
+		}
 		return nil, nil
 	}
 	if err != nil {
@@ -131,11 +134,8 @@ func (s *Service) read() ([]byte, error) {
 // Start runs the program now, after every login, and again whenever it ends. If the
 // service runs already, it is started again with this definition.
 func (s *Service) Start(d Definition) error {
-	if err := check(d); err != nil {
+	if err := s.Check(d); err != nil {
 		return err
-	}
-	if _, ok := s.sys.(systemd); ok && strings.ContainsAny(d.Program, `"'\`) {
-		return fmt.Errorf("systemd cannot run %s, because of the quote or backslash in its path; move aimd somewhere else", d.Program)
 	}
 	if err := s.sys.unload(s.name); err != nil {
 		return err
@@ -186,9 +186,12 @@ func (s *Service) State() (State, error) {
 	return State{Installed: b != nil, Running: pid != 0, PID: pid, Program: s.sys.program(b)}, nil
 }
 
-// check refuses what cannot be written down safely: a line break would start another
+// Check refuses what cannot be written down safely: a line break would start another
 // setting in a systemd file, and XML has no way to write most control characters.
-func check(d Definition) error {
+func (s *Service) Check(d Definition) error {
+	if _, ok := s.sys.(systemd); ok && strings.ContainsAny(d.Program, `"'\`) {
+		return fmt.Errorf("systemd cannot run %s, because of the quote or backslash in its path; move aimd somewhere else", d.Program)
+	}
 	all := append([]string{d.Program, d.Log}, d.Args...)
 	for k, v := range d.Env {
 		all = append(all, k, v)

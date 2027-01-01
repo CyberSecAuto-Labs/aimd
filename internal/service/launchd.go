@@ -120,10 +120,13 @@ func (l launchd) pid(name string) (int, error) {
 // pidLine is the service's own line. Others are indented further.
 var pidLine = regexp.MustCompile(`(?m)^\tpid = (\d+)$`)
 
-// print describes a service. launchctl fails for one that is not loaded.
+// notLoaded is how launchctl exits if there is no such service.
+const notLoaded = 113
+
+// print describes a service.
 func (launchd) print(name string) (out string, loaded bool, err error) {
 	out, err = run("launchctl", "print", domain()+"/"+name)
-	if exit := (*exec.ExitError)(nil); errors.As(err, &exit) {
+	if exit := (*exec.ExitError)(nil); errors.As(err, &exit) && exit.ExitCode() == notLoaded {
 		return "", false, nil
 	}
 	return out, err == nil && strings.TrimSpace(out) != "", err
