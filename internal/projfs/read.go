@@ -202,3 +202,23 @@ func stat(f *os.File) (unix.Stat_t, error) {
 	}
 	return st, nil
 }
+
+// IsCheckout reports whether the folder at rel is the root of a Git checkout of its
+// own: a repository, a submodule or a linked worktree.
+func (d *Dir) IsCheckout(rel string) (bool, error) {
+	parent, name, err := d.openParent(rel, false)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = parent.Close() }()
+	dir, err := openFolder(parent, name)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = dir.Close() }()
+	_, err = lstatat(dir, ".git")
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
