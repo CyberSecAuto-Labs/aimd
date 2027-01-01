@@ -3,15 +3,15 @@ A restored file replaces the current one, so an edit at the last moment is gone.
 Caught by: internal/projfs TestReplaceKeepsLateEdit
 
 diff --git a/internal/projfs/swap.go b/internal/projfs/swap.go
-index 5383f8e..8327685 100644
+index 55cd16c..30136f4 100644
 --- a/internal/projfs/swap.go
 +++ b/internal/projfs/swap.go
-@@ -92,7 +92,7 @@ func (d *Dir) Replace(rel string, c Content, p history.Proof, verify func(histor
- 	if err := d.ready(rel, parent); err != nil {
+@@ -101,7 +101,7 @@ func (d *Dir) Replace(rel string, c Content, p history.Proof, verify func(histor
+ 	if err := errors.Join(d.ready(rel, parent), stillFile(parent, name, rel)); err != nil {
  		return Outcome{}, errors.Join(err, it.remove())
  	}
 -	if err := d.exchange(int(it.dir.Fd()), contentF, int(parent.Fd()), name); err != nil {
 +	if err := unix.Renameat(int(it.dir.Fd()), contentF, int(parent.Fd()), name); err != nil {
  		return Outcome{}, errors.Join(fmt.Errorf("replacing %s: %w", rel, err), it.remove())
  	}
- 	if err := d.step("swapped"); err != nil {
+ 	if err := stillFile(it.dir, contentF, rel); err != nil && d.swapBack(it, parent, name, c) {
