@@ -2,9 +2,9 @@ name: security
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "develop"]
   pull_request:
-    branches: ["main"]
+    branches: ["main", "develop"]
   schedule:
     - cron: "0 8 * * 1"  # Monday 08:00 UTC
 
@@ -45,7 +45,7 @@ jobs:
 
   # osv-scanner-action v2 is published as a reusable workflow, not a step action
   # (its root action.yml has no `runs:` section). SARIF is uploaded to the
-  # Security tab only on push to main; on PRs we just run the gate.
+  # Security tab only on push to main; elsewhere we just run the gate.
   osv-scanner:
     name: osv-scanner
     permissions:
@@ -57,4 +57,4 @@ jobs:
       scan-args: |-
         --recursive
         ./
-      upload-sarif: ${{ github.event_name == 'push' }}
+      upload-sarif: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}

@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"bufio"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -43,12 +42,6 @@ registry, make an initial commit, and push to the remote.`,
 		}
 		return RunInit(storeURL, storePath, machine, cfgPath, initYes, cmd.InOrStdin(), cmd.OutOrStdout())
 	},
-}
-
-// registryData is the structure written to .aimd/registry.json on first init.
-type registryData struct {
-	Version  int            `json:"version"`
-	Projects map[string]any `json:"projects"`
 }
 
 // RunInit is the testable core of the init command.
@@ -243,16 +236,7 @@ func scaffoldStore(storeDir, registryPath string, out io.Writer) error {
 	}
 
 	// Write registry.json.
-	registry := registryData{
-		Version:  1,
-		Projects: map[string]any{},
-	}
-	data, err := json.MarshalIndent(registry, "", "  ")
-	if err != nil {
-		return fmt.Errorf("encoding registry: %w", err)
-	}
-	data = append(data, '\n')
-	if err := os.WriteFile(registryPath, data, 0o600); err != nil {
+	if err := registry.Save(registryPath, registry.New()); err != nil {
 		return fmt.Errorf("writing registry.json: %w", err)
 	}
 

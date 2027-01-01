@@ -12,6 +12,7 @@ import (
 
 	"github.com/CyberSecAuto-Labs/aimd/cmd"
 	"github.com/CyberSecAuto-Labs/aimd/internal/config"
+	"github.com/CyberSecAuto-Labs/aimd/internal/registry"
 )
 
 // errReader is an io.Reader that always returns the given error.
@@ -61,12 +62,11 @@ func TestRunInit_NewStore(t *testing.T) {
 	if err := json.Unmarshal(data, &reg); err != nil {
 		t.Fatalf("registry.json is not valid JSON: %v", err)
 	}
-	version, ok := reg["version"]
-	if !ok {
-		t.Error("registry.json missing 'version' field")
+	if got := reg["version"]; got != float64(registry.SchemaVersion) {
+		t.Errorf("registry.json version = %v, want %d", got, registry.SchemaVersion)
 	}
-	if version != float64(1) {
-		t.Errorf("registry.json version = %v, want 1", version)
+	if projects, ok := reg["projects"].(map[string]any); !ok || len(projects) != 0 {
+		t.Errorf("registry.json projects = %v, want an empty object", reg["projects"])
 	}
 
 	// Verify config was written.
