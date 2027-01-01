@@ -166,6 +166,10 @@ func (s *session) open() (err error) {
 	if err := errors.Join(s.e.checkPlace(s.p.Root), checkGitDir(s.p.gitDir)); err != nil {
 		return err
 	}
+	if project.SameRemote(s.p.RemoteURL, s.e.Store.Address()) {
+		return fmt.Errorf("%w: %s is pushed to the repository that aimd saves into, so whoever can read the project could read its private files; aimd needs a repository of its own",
+			ErrRefusedPlace, s.p.Root)
+	}
 	s.info, s.files, err = s.e.Store.Load(s.head, s.p.Key)
 	switch {
 	case errors.Is(err, history.ErrNothingSaved):

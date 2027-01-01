@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -25,6 +26,9 @@ type Report struct {
 	PushProblem string
 	Visible     []string // tracked, but git shows it because of a rule in the project
 	InGit       []string // already in the project's git, so it cannot be hidden
+	// Exposed lists folders that became Git repositories of their own, which show files
+	// that were saved from there.
+	Exposed []string
 	// OnBranches lists tracked paths that switching to one of the named branches of
 	// the project would replace. Only Track sets it.
 	OnBranches map[string][]string
@@ -114,12 +118,30 @@ func (s *session) preview(info history.Info) (r Report, err error) {
 	if r.Result, err = s.look(info, s.e.Ask); err != nil {
 		return r, err
 	}
+	r.Exposed = s.exposed(r.Result)
 	if s.p.Git {
 		if r.InGit, err = hide.InProjectGit(s.p.Root, info.Tracked); err != nil {
 			return r, fmt.Errorf("looking into the project's git: %w", err)
 		}
+		// What is tracked only now is not hidden yet, and need not be.
+		if r.Visible, err = s.visible(s.info.Tracked); err != nil {
+			return r, err
+		}
 	}
 	return r, nil
+}
+
+// visible returns which of the tracked paths git would show now.
+func (s *session) visible(tracked []history.Tracked) ([]string, error) {
+	err := hide.Verify(s.dir, tracked)
+	var visible *hide.VisibleError
+	if errors.As(err, &visible) {
+		return visible.Paths, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("checking what git sees: %w", err)
+	}
+	return nil, nil
 }
 
 // commit records files as the last save of the project.
@@ -154,22 +176,14 @@ func (e *Engine) tellWatcher() { _ = home.NoteChange(e.Home) }
 // recheck makes sure that the project and what git sees of it are still what they
 // were before the files were read, which can take a while.
 func (s *session) recheck(r *Report, tracked []history.Tracked, partial bool) error {
-	if err := errors.Join(s.dir.StillThere(), s.unchanged()); err != nil {
+	if err := errors.Join(s.dir.StillThere(), s.unchanged(), s.keepRemote()); err != nil {
 		return fmt.Errorf("the project changed meanwhile: %w", err)
 	}
-	err := hide.Verify(s.dir, tracked)
-	var visible *hide.VisibleError
-	if !errors.As(err, &visible) {
-		r.Visible = nil
-		if err != nil {
-			return fmt.Errorf("checking what git sees: %w", err)
-		}
-		return nil
+	var err error
+	if r.Visible, err = s.visible(tracked); err != nil || partial || len(r.Visible) == 0 {
+		return err
 	}
-	if r.Visible = visible.Paths; partial {
-		return nil
-	}
-	return errors.Join(err, s.hide(&Report{}, s.info.Tracked, true))
+	return errors.Join(&hide.VisibleError{Paths: r.Visible}, s.hide(&Report{}, s.info.Tracked, true, trackedPaths(tracked)...))
 }
 
 // finish does what can be done again at any time after a save.
@@ -184,7 +198,12 @@ func (s *session) finish(r *Report, info history.Info, hidden []history.Tracked)
 	if err != nil {
 		return fmt.Errorf("saved, but keeping the files searchable failed: %w", err)
 	}
-	r.Warnings = append(r.Warnings, warnings...)
+	others, err := s.hiddenByOthers(info.Tracked)
+	if err != nil {
+		return fmt.Errorf("saved, but %w", err)
+	}
+	r.Warnings = slices.Concat(r.Warnings, warnings, others)
+	r.Exposed = s.exposed(r.Result)
 	if s.p.Git {
 		if r.InGit, err = hide.InProjectGit(s.p.Root, info.Tracked); err != nil {
 			return fmt.Errorf("saved, but looking into the project's git failed: %w", err)
@@ -212,8 +231,14 @@ func (s *session) publish(r *Report) (err error) {
 }
 
 // hide hides paths from git and notes those that stay visible, if that is allowed.
-func (s *session) hide(r *Report, tracked []history.Tracked, partial bool) error {
-	err := hide.FromGit(s.dir, hide.Rules{Tracked: tracked, Partial: partial})
+// Git sees what this store tracked before and the paths in shown again, unless they
+// are in tracked.
+func (s *session) hide(r *Report, tracked []history.Tracked, partial bool, shown ...string) error {
+	past := func() ([]string, error) {
+		before, err := s.e.Store.EverTracked(s.head, s.p.Key)
+		return append(before, shown...), err //nolint:wrapcheck // wrapped below
+	}
+	err := hide.FromGit(s.dir, hide.Rules{Tracked: tracked, Partial: partial, Past: past})
 	var visible *hide.VisibleError
 	if partial && errors.As(err, &visible) {
 		r.Visible = visible.Paths
@@ -223,6 +248,58 @@ func (s *session) hide(r *Report, tracked []history.Tracked, partial bool) error
 		return fmt.Errorf("hiding files from git: %w", err)
 	}
 	return nil
+}
+
+func trackedPaths(tracked []history.Tracked) []string {
+	var paths []string
+	for _, t := range tracked {
+		paths = append(paths, t.Path)
+	}
+	return paths
+}
+
+// hiddenByOthers returns a warning about files that aimd's lines hide although this
+// store does not track them.
+func (s *session) hiddenByOthers(tracked []history.Tracked) ([]string, error) {
+	others, err := hide.Others(s.dir, tracked)
+	if err != nil {
+		return nil, fmt.Errorf("looking at what is hidden from git: %w", err)
+	}
+	var warnings []string
+	for _, p := range others {
+		warnings = append(warnings, fmt.Sprintf("%s is not tracked here, but still hidden from Git, perhaps by an aimd with another folder. If Git may see it, run `aimd untrack %s`", p, p))
+	}
+	return warnings, nil
+}
+
+// exposed returns the folders that have become Git repositories of their own, and
+// whose git shows files that were saved from there. What the project's git ignores does
+// not matter to it.
+func (s *session) exposed(result capture.Result) []string {
+	var found []string
+	for dir, why := range result.Skipped {
+		if why != capture.NestedRepo {
+			continue
+		}
+		var saved []history.Tracked
+		for p := range s.last {
+			rel, in := strings.CutPrefix(onThisSystem(p), onThisSystem(dir)+"/")
+			if in && exists(filepath.Join(s.p.Root, dir, rel)) {
+				saved = append(saved, history.Tracked{Path: rel})
+			}
+		}
+		if len(saved) == 0 {
+			continue
+		}
+		root := filepath.Join(s.p.Root, dir)
+		visible, err := hide.Check(root, trackedPaths(saved))
+		known, knownErr := hide.InProjectGit(root, saved)
+		if len(visible)+len(known) > 0 || err != nil || knownErr != nil {
+			found = append(found, dir)
+		}
+	}
+	slices.Sort(found)
+	return found
 }
 
 // searchRules lets search find what is saved, and nothing that was held back.

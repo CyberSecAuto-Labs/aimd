@@ -21,6 +21,7 @@ type Status struct {
 	Changed, New, Deleted []string
 	Held, Skipped         map[string]capture.Reason
 	InGit, Visible        []string            // see Report
+	Exposed               []string            // see Report
 	OtherBranches         map[string][]string // see Report.OnBranches
 	// Leftovers are files that a restore replaced and that are not saved anywhere.
 	Leftovers []projfs.Leftover
@@ -33,7 +34,7 @@ type Status struct {
 
 // Clean reports whether everything is saved and pushed, and nothing needs attention.
 func (s Status) Clean() bool {
-	return len(s.Changed)+len(s.New)+len(s.Deleted)+len(s.Held)+len(s.Skipped)+len(s.InGit)+len(s.Visible)+
+	return len(s.Changed)+len(s.New)+len(s.Deleted)+len(s.Held)+len(s.Skipped)+len(s.InGit)+len(s.Visible)+len(s.Exposed)+
 		len(s.OtherBranches)+len(s.Leftovers)+s.Unpushed+len(s.Warnings) == 0 && !s.UnknownSaves
 }
 
@@ -80,6 +81,7 @@ func (e *Engine) status(p Project) (st Status, at history.CommitID, err error) {
 		return st, at, err
 	}
 	st = Status{Tracked: s.info.Tracked, Changed: r.Changed, New: r.New, Deleted: r.Deleted, Held: r.Held, Skipped: r.Skipped}
+	st.Exposed = s.exposed(r)
 	if err := s.lookAtGit(&st); err != nil {
 		return st, at, err
 	}
@@ -125,16 +127,13 @@ func (s *session) lookAtGit(st *Status) (err error) {
 		return fmt.Errorf("looking at the project's other branches: %w", err)
 	}
 	st.Warnings = append(st.Warnings, unreadBranches(unread)...)
-	err = hide.Verify(s.dir, s.info.Tracked)
-	var visible *hide.VisibleError
-	if errors.As(err, &visible) {
-		st.Visible = visible.Paths
-		return nil
-	}
+	others, err := s.hiddenByOthers(s.info.Tracked)
 	if err != nil {
-		return fmt.Errorf("checking what git sees: %w", err)
+		return err
 	}
-	return nil
+	st.Warnings = append(st.Warnings, others...)
+	st.Visible, err = s.visible(s.info.Tracked)
+	return err
 }
 
 // unsaved returns the displaced files whose content is in no save.
