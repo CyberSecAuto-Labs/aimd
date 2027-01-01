@@ -64,7 +64,7 @@ func TestDryRunWritesNothing(t *testing.T) {
 	check("relocate", err)
 	_, err = e.Forget(p, true)
 	check("forget", err)
-	plan, err := e.PlanReset(true)
+	plan, err := e.PlanReset(true, false)
 	check("plan reset", err)
 	if !slices.ContainsFunc(plan.Projects, func(k engine.Known) bool { return k.Key == w.Git.Key }) {
 		t.Errorf("plan reset: %+v", plan)
@@ -116,7 +116,7 @@ func TestReset(t *testing.T) {
 	w := tracked(t)
 	w.Plain.Write("todo/x", "x 1")
 	w.Track(w.Plain, "todo")
-	plan, err := w.Engine().PlanReset(true)
+	plan, err := w.Engine().PlanReset(true, false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -364,3 +364,236 @@ func TestTerminalIsNotReplaced(t *testing.T) {
 	time.Sleep(400 * time.Millisecond)
 	s.rounds(1)
 }
+
+func TestResetStopsTheService(t *testing.T) {
+	u, _, s := withManager(t)
+	u.ok("service", "start")
+	wantText(t, u.ok("reset", "--dry-run"), "Would stop the background service")
+	out, err := u.answer("n\n", "reset")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantText(t, out, "Forget 1 project on this machine, and stop the background service?", "Nothing was changed")
+	if strings.Count(out, "?") != 2 { // the mark in front, and the question
+		t.Errorf("more than one question:\n%s", out)
+	}
+	u.started(t, s, true)
+	gitAdds(t, u, "src/main.go")
+
+	out, err = u.answer("y\n", "reset")
+	if err != nil {
+		t.Fatalf("reset: %v\n%s", err, out)
+	}
+	wantText(t, out, "✓ The background service is off", "✓ Forgot 1 project")
+	u.started(t, s, false)
+	gitAdds(t, u, "AGENTS.md", "notes/a", "notes/b", "src/main.go")
+}
+
+// saveOnStop makes the service save something when it is told to stop, as the real one
+// does.
+func saveOnStop(t *testing.T, u *user, dir string) {
+	t.Helper()
+	line := "bootout*|\"--user disable\"*) rm -f on;;"
+	git := "env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C '" + u.StoreDir() + "' commit -q --allow-empty -m 'save\n\nAimd-Verb: save\nAimd-Machine: laptop'"
+	for _, name := range []string{"launchctl", "systemctl"} {
+		p := filepath.Join(dir, name)
+		b, err := os.ReadFile(p)
+		if err != nil || !strings.Contains(string(b), line) {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(strings.Replace(string(b), line, "bootout*|\"--user disable\"*) rm -f on; "+git+";;", 1)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestResetAfterTheLastSaveOfTheService(t *testing.T) {
+	u, dir, s := withManager(t)
+	saveOnStop(t, u, dir)
+	u.ok("service", "start")
+	// Nothing is emptied that the user was not told about.
+	out, err := u.answer(u.Remote+"\n", "reset", "--remote")
+	mustNotWork(t, out, err)
+	wantText(t, out, "It also stops the background service", "✓ The background service is off")
+	if len(testkit.BranchFiles(t, u.Remote, u.Git.Key)) == 0 {
+		t.Error("the private repository was emptied")
+	}
+	u.started(t, s, false)
+
+	u.ok("service", "start")
+	before := testkit.Git(t, u.StoreDir(), "rev-parse", "main")
+	wantText(t, u.ok("reset", "--yes"), "✓ The background service is off", "✓ Forgot 1 project")
+	if testkit.Git(t, u.StoreDir(), "rev-parse", "main") == before {
+		t.Error("the service saved nothing, so this shows nothing")
+	}
+}
+
+// A yes is about what was there when the question was asked.
+func TestResetWhenTheServiceChangedMeanwhile(t *testing.T) {
+	t.Run("another tracked file", func(t *testing.T) {
+		u, _, _ := withManager(t)
+		u.ok("service", "start")
+		out, err := u.answerAfter(func() {
+			u.Git.Write("private.txt", "1")
+			u.Track(u.Git, "private.txt")
+		}, "y\n", "reset")
+		mustNotWork(t, out, err)
+		wantText(t, out, "`aimd service start` turns it on again")
+		gitAdds(t, u, "src/main.go")
+	})
+	t.Run("another definition", func(t *testing.T) {
+		u, _, s := withManager(t)
+		u.ok("service", "start")
+		out, err := u.answerAfter(func() {
+			if err := os.WriteFile(s.Path(), []byte("mine"), 0o600); err != nil {
+				t.Error(err)
+			}
+		}, "y\n", "reset")
+		mustNotWork(t, out, err, "was not written by aimd")
+		if b, err := os.ReadFile(s.Path()); err != nil || string(b) != "mine" {
+			t.Errorf("the definition is %q, %v", b, err)
+		}
+		gitAdds(t, u, "src/main.go")
+	})
+}
+
+// Its files would not be saved by anything afterwards.
+func TestResetAfterAFailedLastSave(t *testing.T) {
+	u, _, s := withManager(t)
+	u.ok("service", "start")
+	failed := home.Running{PID: 4242, Unsaved: "no space"}
+	if err := failed.Save(u.Home); err != nil {
+		t.Fatal(err)
+	}
+	out, err := u.run("reset", "--yes")
+	mustNotWork(t, out, err, "no space", "aimd save --all")
+	u.started(t, s, false)
+	gitAdds(t, u, "src/main.go")
+	u.ok("save", "--all")
+	wantText(t, u.ok("reset", "--yes"), "✓ Forgot 1 project")
+}
+
+func TestResetWithoutProjects(t *testing.T) {
+	u, _, s := withManager(t)
+	u.ok("remove", "--yes")
+	u.ok("service", "start")
+	out := u.ok("reset", "--dry-run")
+	wantText(t, out, "Would stop the background service")
+	if strings.Contains(out, "0 projects") {
+		t.Errorf("out:\n%s", out)
+	}
+	out, err := u.answer("y\n", "reset")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantText(t, out, "Stop the background service?", "✓ The background service is off", "nothing to forget")
+	u.started(t, s, false)
+}
+
+func TestResetWithATerminalAsWell(t *testing.T) {
+	u, _, s := withManager(t)
+	u.ok("service", "start")
+	testkit.HoldWatch(t, u.StoreDir())
+	out, err := u.run("reset", "--yes")
+	if err == nil || !strings.Contains(err.Error(), "`aimd watch` is running") {
+		t.Errorf("reset = %v", err)
+	}
+	wantText(t, out, "The background service is off. `aimd service start` turns it on again")
+	u.started(t, s, false)
+	gitAdds(t, u, "src/main.go")
+}
+
+func TestResetAndAnUnusualService(t *testing.T) {
+	u, dir, s := withManager(t)
+	// It runs, but its definition is gone.
+	u.ok("service", "start")
+	if err := os.Remove(s.Path()); err != nil {
+		t.Fatal(err)
+	}
+	wantText(t, u.ok("reset", "--dry-run"), "Would stop the background service")
+	// Somebody else wrote it: nothing is asked, and nothing changes.
+	if err := os.WriteFile(s.Path(), []byte("mine"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := u.answer("y\n", "reset")
+	mustNotWork(t, out, err, s.Path()+" was not written by aimd", "aimd service stop")
+	if b, err := os.ReadFile(s.Path()); err != nil || string(b) != "mine" {
+		t.Errorf("the definition is %q, %v", b, err)
+	}
+	gitAdds(t, u, "src/main.go")
+	if err := os.Remove(s.Path()); err != nil {
+		t.Fatal(err)
+	}
+	wantText(t, u.ok("reset", "--yes"), "✓ The background service is off", "✓ Forgot 1 project")
+	u.started(t, s, false)
+
+	// The system does not say whether there is one.
+	u.ok("relocate")
+	for _, name := range []string{"launchctl", "systemctl"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\necho 'no answer' >&2; exit 1\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Without a definition, there is no reason to speak of a service.
+	if out := u.ok("doctor"); strings.Contains(out, "background service") {
+		t.Errorf("doctor:\n%s", out)
+	}
+	if err := os.WriteFile(s.Path(), s.Render(service.Definition{Program: u.program}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = u.run("doctor")
+	mustNotWork(t, out, err)
+	wantText(t, out, "✗ the background service", "no answer")
+	out, err = u.run("reset", "--yes")
+	mustNotWork(t, out, err, "no answer")
+	gitAdds(t, u, "src/main.go")
+	if err := os.Remove(s.Path()); err != nil {
+		t.Fatal(err)
+	}
+	out = u.ok("reset", "--yes")
+	wantText(t, out, "✓ Forgot 1 project")
+	if strings.Contains(out, "service") {
+		t.Errorf("reset:\n%s", out)
+	}
+}
+
+func TestDoctorAndTheService(t *testing.T) {
+	u, dir, s := withManager(t)
+	if out := u.ok("doctor"); strings.Contains(out, "background service") {
+		t.Errorf("it speaks of a service that is off:\n%s", out)
+	}
+	u.ok("service", "start")
+	wantText(t, u.ok("doctor"), "✓ the background service runs")
+
+	bad := func(part string) {
+		t.Helper()
+		out, err := u.run("doctor")
+		if err == nil {
+			t.Error("doctor found nothing")
+		}
+		wantText(t, out, "✗ the background service", part)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "broken"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bad("does not run as it should")
+	if err := os.Remove(filepath.Join(dir, "broken")); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(s.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := s.State()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.Path(), []byte(strings.ReplaceAll(string(b), st.Program, "/gone/aimd")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bad("/gone/aimd, which is not there any more")
+	if err := os.Remove(s.Path()); err != nil {
+		t.Fatal(err)
+	}
+	bad("won't start at the next login")
+}

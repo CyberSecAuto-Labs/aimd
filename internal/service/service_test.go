@@ -177,8 +177,8 @@ func TestLaunchdGivesNoAnswer(t *testing.T) {
 	if err := os.WriteFile(deaf, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if st, err := s.State(); err == nil {
-		t.Errorf("state = %+v", st)
+	if st, err := s.State(); err == nil || !st.Installed || st.Program != example.Program {
+		t.Errorf("state = %+v, %v; what the definition says is known", st, err)
 	}
 	if err := s.Stop(); err == nil {
 		t.Error("it says that the service is off")
@@ -311,7 +311,7 @@ func TestLaunchd(t *testing.T) {
 		if err := s.Start(example); err != nil {
 			t.Fatalf("start: %v\n%q", err, calls())
 		}
-		state(State{Installed: true, Running: true, PID: 4242, Program: example.Program})
+		state(State{Installed: true, AtLogin: true, Running: true, PID: 4242, Program: example.Program})
 	}
 	for range 2 {
 		if err := s.Stop(); err != nil {
@@ -362,7 +362,7 @@ func TestSystemd(t *testing.T) {
 	t.Setenv("HOME", user)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(user, "conf"))
 	calls := standIn(t, "systemctl", `case "$2 $3" in
-"restart aimd.service") touch on;; "disable --now") rm -f on;; "show "*) [ -f on ] && echo 4242 || echo 0;; esac`)
+"restart aimd.service") touch on;; "disable --now") rm -f on;; "show "*) [ -f on ] && echo 4242 || echo 0;; "is-enabled "*) [ ! -f disabled ];; esac`)
 	s, err := on("linux", filepath.Join(user, ".aimd"))
 	if err != nil {
 		t.Fatal(err)
@@ -373,7 +373,15 @@ func TestSystemd(t *testing.T) {
 	if err := s.Start(example); err != nil {
 		t.Fatal(err)
 	}
-	if st, err := s.State(); err != nil || !st.Running || st.PID != 4242 || st.Program != example.Program {
+	if st, err := s.State(); err != nil || !st.Running || !st.AtLogin || st.PID != 4242 || st.Program != example.Program {
+		t.Errorf("state = %+v, %v", st, err)
+	}
+	// Disabled by hand, it goes on until the next login.
+	disabled, _, _ := strings.Cut(os.Getenv("PATH"), ":")
+	if err := os.WriteFile(filepath.Join(disabled, "disabled"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := s.State(); err != nil || !st.Installed || !st.Running || st.AtLogin {
 		t.Errorf("state = %+v, %v", st, err)
 	}
 	if err := s.Stop(); err != nil {

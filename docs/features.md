@@ -86,9 +86,9 @@ Git takes hidden files for unimportant ones:
 - **Switching to another branch** that has a file with the same name replaces yours without a warning. `aimd track` and `aimd status` tell you which files and branches that concerns.
 - **`git clean -x` and `git clean -X`** delete your files.
 
-aimd can only bring back what was saved, so run `aimd save` first. `aimd watch` saves with a delay of a minute or more.
+aimd can only bring back what was saved, so run `aimd save` first. `aimd service` and `aimd watch` save with a delay of a minute or more.
 
-If it has happened, do not count on the last save: a save in the meantime, also one by `aimd watch`, has recorded the other file, or that yours is gone. Go back to the branch where the file was yours, and choose the version:
+If it has happened, do not count on the last save: a save in the meantime, also one in the background, has recorded the other file, or that yours is gone. Go back to the branch where the file was yours, and choose the version:
 
 ```bash
 aimd log AGENTS.md                         # find the last version that was yours
@@ -186,9 +186,50 @@ This changes nothing and does not use the network. What it says about your priva
 |---|---|
 | `--all` | Show every project in one line each, or in full with `-v` |
 
+## aimd service
+
+Save every project on this machine in the background, without a terminal.
+
+```
+aimd service start
+aimd service stop
+aimd service status
+```
+
+```
+$ aimd service start
+✓ aimd saves your projects in the background now, and after every login
+  log: /Users/you/Library/Logs/aimd.log
+```
+
+It runs [`aimd watch`](#aimd-watch), which says when files are saved. The system starts it at every login, and again if it ends unexpectedly. macOS uses launchd for that, and Linux systemd. Without either, use `aimd watch`.
+
+**Notifications.** The service cannot ask you anything, so a notification says when:
+
+- a file looks like a secret, or several files are gone, and it needs your answer
+- the project's Git can see a private file
+- another machine has saved something, so nothing is pushed until you decide
+- saving has failed for 15 minutes, or nothing could be pushed for a day
+
+Each problem is shown once. A notification names the project, never a file. macOS shows it under the name "Script Editor", because aimd is not an app. Linux needs the program `notify-send`; without it, only the log and `aimd status` tell you.
+
+**Upgrades.** A minute or two after an upgrade of aimd, the service changes to the new version by itself. If that one does not start, it goes on with the old one.
+
+**Passwords.** The service cannot type one. If Git needs one to push, saves stay on this machine until you run `aimd save` in a terminal.
+
+**Protected folders.** macOS may ask whether aimd may read your Documents, Desktop or Downloads folder, if a project is in there. Until you allow it, that project is not saved.
+
+**When to start it again.** The service keeps the `PATH` and the `AIMD_HOME` that you had at `aimd service start`. After changing one of them, run that again. Each `AIMD_HOME` has a service of its own.
+
+**The log.** On macOS, it is kept at about 1 MB, plus one older file. On Linux, it is in the system journal. It can name your private files: on macOS only you can read it, on Linux also the administrators of the computer.
+
+| Flag | Description |
+|---|---|
+| `--yes`, `-y` | For `start` and `stop`: also replace or remove a service of the same name that aimd did not write |
+
 ## aimd watch
 
-Save every project on this machine by itself.
+Save every project on this machine by itself, as long as the terminal is open. [`aimd service`](#aimd-service) does the same in the background.
 
 ```
 aimd watch
@@ -198,9 +239,7 @@ aimd saves every project once on start. After that, it saves a project after a m
 
 It never asks. What needs an answer is left out until you run `aimd save` in a terminal, and `aimd status` lists it. Ctrl-C stops it, after saving what is still waiting. If that takes more than 15 seconds, it names the projects that are not saved.
 
-Every 15 minutes, it looks for projects and paths that were tracked since it started. Until then, run `aimd save` yourself after editing them.
-
-To run it in the background, use the templates for [macOS](launchd.plist) and [Linux](aimd.service). Each says at the top how to install it, with the path of your aimd.
+Every 15 minutes, it also looks at all projects, in case the system has missed a change.
 
 ## aimd doctor
 
@@ -210,7 +249,7 @@ Check that everything works.
 aimd doctor [--all]
 ```
 
-It checks that your private repository can be reached, that Git cannot see your files, that aimd's rules for search are in place, that nothing waits after a restore, and that no symlinks of an older aimd are left. It changes nothing, and ends with an error if something is marked ✗, so scripts can use it.
+It checks that your private repository can be reached, that Git cannot see your files, that aimd's rules for search are in place, that nothing waits after a restore, that no symlinks of an older aimd are left, and that `aimd service` works if it is on. It changes nothing, and ends with an error if something is marked ✗, so scripts can use it.
 
 | Flag | Description |
 |---|---|
@@ -240,7 +279,7 @@ Tell aimd that a project is in this folder now.
 aimd relocate [<project>]
 ```
 
-Run it in the new folder after you moved a project, or on a new machine after cloning it. It does not touch your files. `aimd restore` then puts back those that are missing.
+Run it in the new folder after you moved a project, or on a new machine after cloning it. It does not touch your files. `aimd restore` then puts back those that are missing. In a new clone, aimd does not take a missing file for deleted without asking, until you have restored or answered.
 
 Also run it after `git init` in a folder that was not a Git repository, before `git add`.
 
@@ -268,11 +307,11 @@ Undo aimd's changes in every project on this machine.
 aimd reset [--remote]
 ```
 
-It takes aimd's lines out of `.git/info/exclude` and `.ignore`, and forgets the projects. All files stay where they are. A project that is not in its folder any more keeps those lines.
+It takes aimd's lines out of `.git/info/exclude` and `.ignore`, and forgets the projects. All files stay where they are. A project that is not in its folder any more keeps those lines. If `aimd service` runs, it is stopped first.
 
 **Before uninstalling aimd:**
 
-1. Stop `aimd watch`.
+1. Stop `aimd watch` if it runs in a terminal.
 2. Run `aimd relocate` in projects you have moved.
 3. Run `aimd save --all`, then `aimd status --all`. It must not say that saves are not pushed yet. After a reset, aimd no longer saves these projects.
 4. Run `aimd reset`.
