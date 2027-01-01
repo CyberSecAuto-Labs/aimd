@@ -182,3 +182,21 @@ func TestDeriveKeyFromPath_Deterministic(t *testing.T) {
 		t.Errorf("DeriveKeyFromPath not deterministic: %q != %q", key1, key2)
 	}
 }
+
+// Two remotes can have the same key, since a key has no slashes.
+func TestSameRemote(t *testing.T) {
+	for _, c := range []struct {
+		a, b string
+		want bool
+	}{
+		{"https://example.com/me/app.git", "git@example.com:me/app", true},
+		{"ssh://git@example.com:22/me/app.git", "https://example.com/Me/App", true},
+		{"https://example.com/me/app.git", "https://example.com/me~app.git", false},
+		{"https://example.com/me/app.git", "https://example.com/me/else.git", false},
+		{"", "", false},
+	} {
+		if got := project.SameRemote(c.a, c.b); got != c.want {
+			t.Errorf("SameRemote(%q, %q) = %v", c.a, c.b, got)
+		}
+	}
+}

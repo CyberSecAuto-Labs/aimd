@@ -1,0 +1,19 @@
+A save is reported although the store's branch did not move.
+
+Caught by: internal/history TestCommitReportsFailedBranchMove
+
+diff --git a/internal/history/commit.go b/internal/history/commit.go
+index 67a83ff..67492a3 100644
+--- a/internal/history/commit.go
++++ b/internal/history/commit.go
+@@ -72,9 +72,7 @@ func (s *Store) Commit(c Change) (CommitID, bool, error) {
+ 	if s.beforeMove != nil {
+ 		s.beforeMove()
+ 	}
+-	if err := s.moveBranch(id, parent); err != nil {
+-		return "", false, err
+-	}
++	_ = s.moveBranch(id, parent)
+ 	return id, true, nil
+ }
+ 

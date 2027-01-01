@@ -1,0 +1,17 @@
+aimd does not ask git whether a path is really hidden.
+
+Caught by: internal/hide TestApplyUndoesItsEntryWhenVisible
+
+diff --git a/internal/hide/hide.go b/internal/hide/hide.go
+index a62297f..55c612a 100644
+--- a/internal/hide/hide.go
++++ b/internal/hide/hide.go
+@@ -248,7 +248,7 @@ func hideFromGit(d *projfs.Dir, r Rules, searchFileIsOurs bool) error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	visible, err := Check(d.Path(), probes)
++	visible, err := Check(d.Path(), probes[:0])
+ 	if err != nil || (len(visible) > 0 && !r.Partial) {
+ 		if undoErr := change.undo(d); undoErr != nil {
+ 			return errors.Join(err, fmt.Errorf("undoing the change to the exclude file: %w", undoErr))

@@ -16,8 +16,8 @@ import (
 //  3. Drop an explicit SSH port (':<digits>'); otherwise convert the scp ':'
 //     host:path separator to '/'
 //  4. Strip .git suffix
-//  5. Convert '/' to '~' for filesystem safety
-//  6. Lowercase the result
+//  5. Lowercase the result
+//  6. Convert '/' to '~' for filesystem safety
 //
 // The port handling makes keys stable: ssh://git@host:22/org/repo.git and
 // git@host:org/repo.git both derive to "host~org~repo".
@@ -25,8 +25,21 @@ func DeriveKey(remoteURL string) (string, error) {
 	if remoteURL == "" {
 		return "", fmt.Errorf("remote URL is empty")
 	}
+	key := strings.ReplaceAll(normalize(remoteURL), "/", "~")
+	if key == "" {
+		return "", fmt.Errorf("could not derive key from remote URL: %q", remoteURL)
+	}
+	return key, nil
+}
 
-	s := remoteURL
+// SameRemote reports whether two addresses lead to the same repository. Their keys do
+// not tell: me/app and me~app have the same one.
+func SameRemote(a, b string) bool {
+	return a != "" && b != "" && normalize(a) == normalize(b)
+}
+
+// normalize returns "host/path" for all the ways to write an address.
+func normalize(s string) string {
 
 	// Step 1: Strip protocol prefixes.
 	for _, prefix := range []string{"ssh://", "https://", "http://", "git@"} {
@@ -46,17 +59,8 @@ func DeriveKey(remoteURL string) (string, error) {
 	// Step 4: Strip .git suffix.
 	s = strings.TrimSuffix(s, ".git")
 
-	// Step 5: Convert '/' to '~'.
-	s = strings.ReplaceAll(s, "/", "~")
-
-	// Step 6: Lowercase.
-	s = strings.ToLower(s)
-
-	if s == "" {
-		return "", fmt.Errorf("could not derive key from remote URL: %q", remoteURL)
-	}
-
-	return s, nil
+	// Step 5: Lowercase.
+	return strings.ToLower(s)
 }
 
 // stripUserinfo removes a leading 'user@' when the '@' appears in the authority

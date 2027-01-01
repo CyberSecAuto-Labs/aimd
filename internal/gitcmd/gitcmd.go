@@ -2,6 +2,7 @@
 package gitcmd
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"slices"
@@ -38,7 +39,12 @@ var repoVars = []string{
 // arguments and working directory. Output is forced to English so callers can
 // match on it regardless of the user's locale.
 func Command(args ...string) *exec.Cmd {
-	cmd := exec.Command("git", args...) //nolint:gosec // always git, and never through a shell
+	return CommandContext(context.Background(), args...)
+}
+
+// CommandContext is Command, stopped when ctx ends.
+func CommandContext(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // always git, and never through a shell
 	cmd.Env = append(cleanEnv(os.Environ()), "LC_ALL=C", "LANG=C")
 	return cmd
 }

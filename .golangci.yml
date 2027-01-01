@@ -16,11 +16,18 @@ linters:
     - gocritic
     - testifylint
     - cyclop
+    - forbidigo
   settings:
     exhaustive:
       default-signifies-exhaustive: true
     cyclop:
       max-complexity: 20
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: ^os\.(WriteFile|Create|CreateTemp|OpenFile|Rename|Remove|RemoveAll|Symlink|Link|Mkdir|MkdirAll|Chmod|Truncate)$
+          pkg: ^os$
+          msg: only internal/{home,history,projfs,lock} may write files, so that project files are never changed by accident
     gosec:
       excludes:
         # G304 flags every read of a path held in a variable, which is most of what
@@ -34,6 +41,15 @@ linters:
       - path: _test\.go
         linters:
           - gosec
+          - forbidigo
+      - path: ^internal/testkit/
+        linters:
+          - gosec
+          - forbidigo
+      # The packages that may write files directly.
+      - path: ^internal/(home|history|projfs|lock)/
+        linters:
+          - forbidigo
 
 formatters:
   enable:

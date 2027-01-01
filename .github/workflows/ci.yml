@@ -72,8 +72,20 @@ jobs:
         with:
           go-version: ${{ matrix.go }}
           cache: true
+      # The tests check what AI tools find when they search with ripgrep.
+      - name: Install ripgrep
+        run: |
+          if ! command -v rg; then
+            if [ "$RUNNER_OS" = Linux ]; then
+              sudo apt-get update && sudo apt-get install -y ripgrep
+            else
+              brew install ripgrep
+            fi
+          fi
       - name: Test
-        run: go test ./... -race -coverprofile=coverage.out -shuffle=on
+        env:
+          AIMD_SEQ_COUNT: "20" # all of them run in "deep tests"
+        run: go test ./... -timeout=20m -race -coverprofile=coverage.out -shuffle=on
       - name: Upload coverage artifact
         if: matrix.os == 'ubuntu-latest' && matrix.go == 'stable'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

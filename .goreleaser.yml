@@ -56,7 +56,7 @@ homebrew_casks:
       name: homebrew-tap
       token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
     homepage: "https://github.com/CyberSecAuto-Labs/aimd"
-    description: "Private AI context overlays for Git repositories"
+    description: "Private AI context files for your projects, saved in your own Git repository"
     completions:
       bash: "completions/aimd.bash"
       zsh: "completions/aimd.zsh"
@@ -71,28 +71,31 @@ homebrew_casks:
           if system_command("/usr/bin/xattr", args: ["-h"]).exit_status == 0
             system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/aimd"]
           end
-    # `brew uninstall` removes only the binary. `~/.aimd` holds the user's store —
-    # their actual tracked files — so it is intentionally left alone on a plain
-    # uninstall (and on the uninstall half of `brew upgrade`). The store is cleaned
-    # up only via the opt-in `zap` stanza below: `brew uninstall --zap aimd`. We
-    # use `trash:` (recoverable) over `delete:` because it is user data.
+    # `brew uninstall` removes only the binary. `~/.aimd` holds the user's store, with
+    # versions that may not be pushed yet, so it is intentionally left alone on a plain
+    # uninstall (and on the uninstall half of `brew upgrade`). The store is cleaned up only
+    # via the opt-in `zap` stanza below: `brew uninstall --zap aimd`. We use `trash:`
+    # (recoverable) over `delete:` because it is user data.
     zap:
       trash:
         - "~/.aimd"
     caveats: |
-      `brew uninstall --zap aimd` moves the store (~/.aimd) to the Trash. Any project
-      still tracking files will be left with broken symlinks and stale
-      .git/info/exclude entries — Homebrew cannot reach into project directories to
-      clean those up. Before uninstalling, run `aimd reset` to restore every tracked
-      file in every project on this machine back to a real file.
+      `brew uninstall --zap aimd` moves aimd's folder (~/.aimd), with the local copy of
+      your private store, to the Trash. Saves that were not pushed are only there.
+      Homebrew cannot reach into project folders. So before uninstalling:
 
-      After `aimd reset` those private files are no longer hidden from git. Check
+        1. Run `aimd service stop`, and `aimd relocate` in projects you have moved.
+        2. Run `aimd save --all`, and check with `aimd status --all` that all is pushed.
+        3. Run `aimd reset`. It takes aimd's lines out of .git/info/exclude and .ignore
+           in every project on this machine. Your files stay where they are.
+
+      After `aimd reset` those private files are no longer hidden from Git. Check
       `git status` before running `git add .` in your projects.
 
 nfpms:
   - vendor: CyberSecAuto-Labs
     homepage: "https://github.com/CyberSecAuto-Labs/aimd"
-    description: "Private AI context overlays for Git repositories"
+    description: "Private AI context files for your projects, saved in your own Git repository"
     license: "Apache-2.0"
     maintainer: "CyberSecAuto-Labs"
     formats:

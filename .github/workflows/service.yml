@@ -1,0 +1,54 @@
+name: service
+
+# Run aimd as a real background service, with launchd and with systemd.
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/service.yml"
+      - "go.mod"
+      - "cmd/**"
+      - "internal/**"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  real-service:
+    name: real-service (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "stable"
+          cache: true
+      # The runner has no login session, so start the user's own systemd by hand.
+      - name: Start systemd for this user
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          for _ in $(seq 1 30); do
+            XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user show-environment >/dev/null && exit 0
+            sleep 1
+          done
+          exit 1
+      - name: Use a real service
+        # go test also succeeds if the test is skipped, so look for the result.
+        shell: bash
+        env:
+          AIMD_SERVICE_TEST: "1"
+        run: |
+          go test -run '^TestRealService$' -timeout=15m -v ./cmd/ | tee result
+          grep -q '^--- PASS: TestRealService ' result

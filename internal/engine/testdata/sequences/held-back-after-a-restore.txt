@@ -1,0 +1,8 @@
+# An edit was replaced by a restore, and so backed up. Then the file is gone, together
+# with another one. The save that asks about them must not bring the edit back.
+edit app AGENTS.md 0
+restore app AGENTS.md 0
+delete app AGENTS.md 0
+delete app notes/a 0
+save app - 0
+missing app - 0
