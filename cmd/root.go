@@ -31,6 +31,10 @@ type Env struct {
 	// notify.Send and time.Now if nil.
 	Notify func(title, text string) error
 	Now    func() time.Time
+	// Program is aimd as the service runs it, and LookEvery how often the service looks
+	// for a new version there.
+	Program   string
+	LookEvery time.Duration
 }
 
 // app is one run of aimd.
@@ -111,7 +115,7 @@ Git with .git/info/exclude, and lets search tools find them with an .ignore file
 		&cobra.Group{ID: "inspect", Title: "Inspection:"},
 	)
 	root.AddCommand(a.initCmd(), a.relocateCmd(), a.trackCmd(), a.untrackCmd(), a.removeCmd(), a.resetCmd(),
-		a.saveCmd(), a.restoreCmd(), a.watchCmd(), a.logCmd(), a.statusCmd(), a.doctorCmd(), syncCmd())
+		a.saveCmd(), a.restoreCmd(), a.watchCmd(), a.serviceCmd(), a.logCmd(), a.statusCmd(), a.doctorCmd(), syncCmd())
 	return root
 }
 
