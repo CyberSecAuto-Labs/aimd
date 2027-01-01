@@ -1,10 +1,8 @@
 // Package lock provides a cross-process advisory lock over the aimd store.
 //
-// aimd keeps a single private store (git worktree + index, registry.json,
-// overlays, symlinks, .git/info/exclude) that every mutating command touches.
-// Two aimd processes running at once can corrupt that state or lose writes, so
-// mutating commands serialize on one store-level lock; read commands take a
-// shared lock or report the store busy.
+// aimd keeps a single private store that every command that writes uses. Two of them
+// at once could lose saves, so they wait for each other. Commands that only look take
+// no lock, because what is saved never changes.
 //
 // The lock is advisory (it only constrains processes that call Acquire) and is
 // backed by flock(2) on the file <storeDir>/.git/aimd.lock. It lives inside the

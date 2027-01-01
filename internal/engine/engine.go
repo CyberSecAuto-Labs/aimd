@@ -34,6 +34,9 @@ type Engine struct {
 	Now     func() time.Time
 	// LockWait is how long to wait for another aimd, lock.DefaultTimeout if zero.
 	LockWait time.Duration
+	// DryRun makes commands report what they would do. They write nothing, not
+	// even the answers to questions, and take no lock.
+	DryRun bool
 	// Step runs between any two effects. Tests stop there; otherwise it is nil.
 	Step func(name string) error
 
@@ -43,6 +46,9 @@ type Engine struct {
 }
 
 func (e *Engine) step(name string) error {
+	if e.DryRun {
+		return fmt.Errorf("stopped before %q: a dry run must not change anything", name)
+	}
 	if e.Step == nil {
 		return nil
 	}
@@ -102,6 +108,9 @@ func (s *session) start(p Project) (*session, error) {
 
 // enter takes the lock and looks at the store.
 func (e *Engine) enter() (*session, error) {
+	if e.DryRun {
+		return e.load()
+	}
 	wait := e.LockWait
 	if wait == 0 {
 		wait = lock.DefaultTimeout

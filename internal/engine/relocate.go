@@ -36,6 +36,9 @@ func (e *Engine) Relocate(key, newRoot string) (Report, error) {
 		return r, err
 	}
 	r.Commit = s.head
+	if e.DryRun {
+		return r, nil
+	}
 	// Hide before the first restore creates files there.
 	if err := s.hide(&r, s.info.Tracked, true); err != nil {
 		return r, err
@@ -143,7 +146,8 @@ func sameRemote(p Project, key string, info history.Info) error {
 		return nil // nothing to compare
 	}
 	if !project.SameRemote(info.RemoteURL, p.RemoteURL) {
-		return fmt.Errorf("%s is not a copy of this project: its remote is %q", p.Root, p.RemoteURL)
+		return fmt.Errorf("%s is not a copy of this project: its remote is %q, not %q; if the address of the project changed, run `aimd remove %s`, then `aimd track <path>`",
+			p.Root, p.RemoteURL, info.RemoteURL, info.Name)
 	}
 	return nil
 }

@@ -153,3 +153,16 @@ func (s *Store) changes(ids, root, where string) (map[CommitID][]PathChange, err
 	}
 	return found, nil
 }
+
+// When returns the time of a save.
+func (s *Store) When(id CommitID) (time.Time, error) {
+	out, err := s.line("show", "-s", "--format=%cI", string(id), "--")
+	if err != nil {
+		return time.Time{}, err
+	}
+	when, err := time.Parse(time.RFC3339, out)
+	if err != nil {
+		return when, fmt.Errorf("reading the store's history: %w", err)
+	}
+	return when, nil
+}

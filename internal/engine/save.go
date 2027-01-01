@@ -28,7 +28,12 @@ type Report struct {
 	// OnBranches lists tracked paths that switching to one of the named branches of
 	// the project would replace. Only Track sets it.
 	OnBranches map[string][]string
-	Warnings   []string
+	// StillHidden means that Untrack was given something inside a tracked folder, which
+	// git cannot show on its own.
+	StillHidden bool
+	// Shown means that git can see files that were hidden before.
+	Shown    bool
+	Warnings []string
 	// Kept lists what earlier restores replaced and aimd could not save.
 	Kept []projfs.Leftover
 }
@@ -50,6 +55,9 @@ func (e *Engine) Save(p Project, verb string) (Report, error) {
 // the save: what comes before can be thrown away, what comes after can be redone.
 // partial goes on if some tracked paths cannot be hidden from git.
 func (s *session) save(info history.Info, verb string, partial bool) (Report, error) {
+	if s.e.DryRun {
+		return s.preview(info)
+	}
 	kept, err := s.tidy()
 	r := Report{Project: s.p, Commit: s.head, Kept: kept}
 	if err != nil {
@@ -98,6 +106,20 @@ func (s *session) save(info history.Info, verb string, partial bool) (Report, er
 	return r, s.finish(&r, info, both)
 }
 
+// preview is save without any effect. What was answered is not remembered.
+func (s *session) preview(info history.Info) (r Report, err error) {
+	r = Report{Project: s.p, Commit: s.head}
+	if r.Result, err = s.look(info, s.e.Ask); err != nil {
+		return r, err
+	}
+	if s.p.Git {
+		if r.InGit, err = hide.InProjectGit(s.p.Root, info.Tracked); err != nil {
+			return r, fmt.Errorf("looking into the project's git: %w", err)
+		}
+	}
+	return r, nil
+}
+
 // commit records files as the last save of the project.
 func (s *session) commit(info history.Info, files history.Tree, verb string) (made bool, err error) {
 	change := history.Change{Parent: s.head, Key: s.p.Key, Info: info, Files: files, Verb: verb, Machine: s.e.Machine}
@@ -143,6 +165,7 @@ func (s *session) recheck(r *Report, tracked []history.Tracked, partial bool) er
 // finish does what can be done again at any time after a save.
 func (s *session) finish(r *Report, info history.Info, hidden []history.Tracked) error {
 	if len(hidden) > len(info.Tracked) {
+		r.Shown = s.p.Git
 		if err := s.hide(r, info.Tracked, true); err != nil {
 			return err
 		}

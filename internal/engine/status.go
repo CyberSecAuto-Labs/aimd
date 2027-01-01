@@ -75,7 +75,7 @@ func (e *Engine) status(p Project) (st Status, at history.CommitID, err error) {
 	if !s.inStore {
 		return st, at, fmt.Errorf("%s: %w", s.p.Root, ErrNotTracked)
 	}
-	r, err := s.look()
+	r, err := s.look(s.info, nil)
 	if err != nil {
 		return st, at, err
 	}
@@ -166,6 +166,7 @@ func (s *session) unsaved() ([]projfs.Leftover, error) {
 type Known struct {
 	Project // Root is "" if this machine has no folder for it
 	Tracked []history.Tracked
+	Except  []string // untracked inside tracked folders
 	// Problem is why commands refuse to work on it, for example ErrMoved.
 	Problem error
 }
@@ -206,7 +207,7 @@ func (s *session) known(key string) (Known, error) {
 	case err != nil:
 		return k, fmt.Errorf("the private store: %w", err)
 	default:
-		k.Name, k.RemoteURL, k.Tracked = info.Name, info.RemoteURL, info.Tracked
+		k.Name, k.RemoteURL, k.Tracked, k.Except = info.Name, info.RemoteURL, info.Tracked, info.Except
 	}
 	place, here := s.record.Projects[key]
 	if !here {
@@ -241,6 +242,11 @@ func (e *Engine) Forget(p Project, fromStore bool) (Report, error) {
 		return Report{Project: p}, err
 	}
 	defer s.end()
+	return s.forget(p, fromStore)
+}
+
+func (s *session) forget(p Project, fromStore bool) (Report, error) {
+	e := s.e
 	place, here := s.record.Projects[p.Key]
 	info, _, err := e.Store.Load(s.head, p.Key)
 	inStore := err == nil
@@ -252,6 +258,9 @@ func (e *Engine) Forget(p Project, fromStore bool) (Report, error) {
 	}
 	s.p = Project{Key: p.Key, Name: info.Name, Root: place.Path, Git: place.Git}
 	r := Report{Project: s.p, Commit: s.head}
+	if e.DryRun {
+		return r, nil
+	}
 	if here {
 		why, err := s.openForgotten(place)
 		if err != nil {
@@ -300,7 +309,7 @@ func (e *Engine) Forget(p Project, fromStore bool) (Report, error) {
 func (s *session) finishForget(p Project, fromStore bool) (Report, error) {
 	r := Report{Project: p, Commit: s.head}
 	none := fmt.Errorf("%s: %w", p.Key, ErrNotTracked)
-	if !fromStore || s.head == "" {
+	if !fromStore || s.head == "" || s.e.DryRun {
 		return r, none
 	}
 	if err := s.publish(&r); err != nil || r.Push != history.Pushed {
@@ -353,6 +362,7 @@ func (s *session) unhide(r *Report) error {
 	if err := s.e.step("unhide"); err != nil {
 		return err
 	}
+	r.Shown = s.p.Git
 	if err := hide.Remove(s.dir); err != nil {
 		return fmt.Errorf("taking aimd's lines out: %w", err)
 	}

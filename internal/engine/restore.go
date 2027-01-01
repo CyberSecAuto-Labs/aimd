@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/CyberSecAuto-Labs/aimd/internal/capture"
 	"github.com/CyberSecAuto-Labs/aimd/internal/hide"
@@ -27,7 +28,8 @@ type RestoreRequest struct {
 // RestoreReport is what a restore did.
 type RestoreReport struct {
 	Source history.CommitID // the version that was restored
-	Backup history.CommitID // the save that holds what was replaced
+	When   time.Time        // when that was saved
+	Backup history.CommitID // the save that holds what was replaced, "" if nothing was
 	// Restored was replaced or created. LeftAlone exists and differs from the last
 	// save, but was not asked for. Newer is in a restored folder and not in the version.
 	Restored, LeftAlone, Newer []string
@@ -80,6 +82,11 @@ func (w *restoring) run(req RestoreRequest) error {
 	}
 	if err := w.plan(req.Paths); err != nil {
 		return err
+	}
+	if w.e.DryRun {
+		w.dropUnsaved()
+		w.r.Restored = slices.Sorted(slices.Values(slices.Concat(slices.Collect(maps.Keys(w.replace)), w.create)))
+		return nil
 	}
 	var err error
 	if w.r.Kept, err = w.tidy(); err != nil {
@@ -169,6 +176,9 @@ func (w *restoring) choose(req RestoreRequest) (err error) {
 	}
 	if w.r.Source == "" {
 		return fmt.Errorf("%s: %w", w.p.Name, history.ErrNothingSaved)
+	}
+	if w.r.When, err = store.When(w.r.Source); err != nil {
+		return fmt.Errorf("finding the version: %w", err)
 	}
 	info, files, err := store.Load(w.r.Source, w.p.Key)
 	if err != nil {
@@ -265,7 +275,7 @@ func (w *restoring) plan(rels []string) error {
 	if err := w.leaveToGit(); err != nil {
 		return err
 	}
-	if len(w.replace)+len(w.create) == 0 {
+	if len(w.replace)+len(w.create) == 0 || w.e.DryRun { // finding out takes writing
 		return nil
 	}
 	canSwap := w.e.canSwap
@@ -482,6 +492,20 @@ func (w *restoring) hidden(p string) error {
 	return w.wantHidden(p)
 }
 
+// dropUnsaved finds out what backUp would not save, without writing answers down.
+func (w *restoring) dropUnsaved() {
+	known := maps.Clone(w.record.Answers[w.p.Key])
+	if known == nil {
+		known = map[string]home.Answer{}
+	}
+	for _, p := range slices.Sorted(maps.Keys(w.replace)) {
+		if why, ok := capture.MaySave(p, w.replace[p].Bytes, known, w.e.Ask); !ok {
+			w.r.Unsaved[p] = why
+			delete(w.replace, p)
+		}
+	}
+}
+
 // backUp saves the files that are going to be replaced, and only those: a missing
 // file must not become a recorded deletion here.
 func (w *restoring) backUp() error {
@@ -509,7 +533,9 @@ func (w *restoring) backUp() error {
 	if _, err := w.commit(w.info, files, backupVerb); err != nil {
 		return err
 	}
-	w.r.Backup = w.head
+	if len(w.replace) > 0 {
+		w.r.Backup = w.head
+	}
 	return nil
 }
 
@@ -584,7 +610,7 @@ func (w *restoring) createOne(p string) error {
 // searchable renews the rules for search. Reading the files again tells which ones
 // must stay out of it.
 func (w *restoring) searchable() error {
-	look, err := w.look()
+	look, err := w.look(w.session.info, nil)
 	if err != nil {
 		return err
 	}
@@ -595,9 +621,9 @@ func (w *restoring) searchable() error {
 }
 
 // look compares the project with the last save without saving or asking anything.
-func (s *session) look() (capture.Result, error) {
+func (s *session) look(info history.Info, ask capture.Asker) (capture.Result, error) {
 	r, err := capture.Scan(capture.Input{
-		Dir: s.dir, Info: s.info, Last: s.last, Answers: s.record.Answers[s.p.Key],
+		Dir: s.dir, Info: info, Last: s.last, Answers: s.record.Answers[s.p.Key], Ask: ask,
 		Write: func(b []byte) (history.BlobID, error) { return s.e.Store.BlobID(b), nil },
 	})
 	if err != nil {

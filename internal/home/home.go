@@ -92,3 +92,27 @@ func syncDir(dir string) error {
 	}
 	return nil
 }
+
+// Tighten removes other users' access to aimd's folder and the store inside it, if
+// they were made with wider permissions. A store kept elsewhere is left alone.
+func Tighten(dir, store string) error {
+	if filepath.Dir(filepath.Clean(store)) != dir {
+		return nil
+	}
+	for _, d := range []string{dir, store} {
+		fi, err := os.Stat(d)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err == nil && !fi.IsDir() {
+			return fmt.Errorf("%s is not a folder", d)
+		}
+		if err == nil && fi.Mode().Perm()&0o077 != 0 {
+			err = os.Chmod(d, 0o700) //nolint:gosec // a folder needs the execute bit
+		}
+		if err != nil {
+			return fmt.Errorf("making %s private: %w", d, err)
+		}
+	}
+	return nil
+}

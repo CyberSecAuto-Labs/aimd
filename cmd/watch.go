@@ -1,311 +1,212 @@
 package cmd
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/signal"
-	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/CyberSecAuto-Labs/aimd/internal/engine"
+	"github.com/CyberSecAuto-Labs/aimd/internal/history"
+	"github.com/CyberSecAuto-Labs/aimd/internal/home"
 	"github.com/CyberSecAuto-Labs/aimd/internal/lock"
-	"github.com/CyberSecAuto-Labs/aimd/internal/registry"
-	"github.com/CyberSecAuto-Labs/aimd/internal/store"
+	"github.com/CyberSecAuto-Labs/aimd/internal/output"
 	"github.com/CyberSecAuto-Labs/aimd/internal/watcher"
 )
 
-var (
-	watchAll      bool
-	watchDebounce int
-)
+func (a *app) watchCmd() *cobra.Command {
+	c := &cobra.Command{
+		Use:     "watch",
+		GroupID: "saving",
+		Short:   "Save every project by itself, some time after it changed",
+		Long: `Save the tracked files of every project on this machine: once on start, then after a
+minute without changes, or after ten minutes of constant ones. Several edits in that
+time become one version.
 
-var watchCmd = &cobra.Command{
-	Use:     "watch",
-	GroupID: "sync",
-	Short:   "Watch tracked files and sync after a quiet period",
-	Long: `Watch tracked AI context files and automatically sync each project to the
-private store after a debounce window elapses.
-
-By default watch follows only the current project (detected from the working
-directory). Use --all to watch every registered project. Each change resets that
-project's debounce timer; once the quiet period passes the project is synced.
-
-Press Ctrl-C to stop — any project with pending changes is synced before exit.`,
-	Args: cobra.NoArgs,
-	RunE: func(cmd *cobra.Command, _ []string) error {
-		return RunWatch(cmd.Context(), storePath, machine, watchDebounce, watchAll, cmd.OutOrStdout())
-	},
+It never asks. What needs an answer is left out, and 'aimd status' lists it. Stop it
+with Ctrl-C, which saves what is still waiting.`,
+		Args: cobra.NoArgs,
+		RunE: func(c *cobra.Command, _ []string) error {
+			return a.watch(c.Context())
+		},
+	}
+	c.Flags().Bool("all", true, "")
+	_ = c.Flags().MarkDeprecated("all", "aimd watch always watches every project")
+	return c
 }
 
-// watchFile records the metadata needed to render a change for one watched
-// overlay file.
-type watchFile struct {
-	key  string
-	rel  string
-	name string
-}
-
-// RunWatch is the testable core of the watch command.
-//
-// ctx is the parent context; cancelling it (or a SIGINT/SIGTERM delivered to the
-// process) flushes any pending per-project syncs and returns.
-// storeDir is the resolved path to ~/.aimd/store.
-// machineName identifies the current machine.
-// debounceSecs is the quiet period, in seconds, before syncing after a change.
-// all watches every registered project instead of just the current one.
-// out receives all user-facing output.
-func RunWatch(ctx context.Context, storeDir, machineName string, debounceSecs int, all bool, out io.Writer) error {
-	if err := verifyStore(storeDir); err != nil {
+func (a *app) watch(ctx context.Context) error {
+	if a.dryRun {
+		return errors.New("`aimd watch` has no dry run; `aimd save --all --dry-run` shows what it would save")
+	}
+	if _, err := a.openToWrite(); err != nil {
 		return err
 	}
-
-	// Register this watcher's presence for the whole session so a teardown
-	// (aimd reset) refuses while a watcher is running. Best-effort: if it can't
-	// be taken, watch still functions — the per-sync store lock remains the
-	// correctness guarantee; this only powers reset's "stop watch first" UX.
-	if presence, perr := lock.AcquireWatchPresence(storeDir); perr != nil {
-		_, _ = fmt.Fprintf(out, "warning: could not register watch presence: %v\n", perr)
-	} else {
-		defer func() { _ = presence.Release() }()
-	}
-
-	registryPath := filepath.Join(storeDir, ".aimd", "registry.json")
-	reg, err := registry.LoadOrNew(registryPath)
+	// `aimd reset` refuses to run as long as this is held.
+	presence, err := lock.AcquireWatchPresence(a.store)
 	if err != nil {
-		return fmt.Errorf("loading registry: %w", err)
+		return fmt.Errorf("starting to watch: %w", err)
 	}
+	defer func() { _ = presence.Release() }()
 
-	targets, err := selectProjects(reg, machineName, all)
+	l := &watchLog{a: a, last: map[string]string{}}
+	quiet := cmp.Or(a.Quiet, time.Minute)
+	w, err := watcher.New(watcher.Config{
+		Projects: func() ([]watcher.Target, error) { return a.targets(l) },
+		Save:     func(key string) error { return a.watchSave(l, key) },
+		Quiet:    quiet, Longest: cmp.Or(a.Longest, 10*time.Minute), Sweep: cmp.Or(a.Sweep, 15*time.Minute),
+		Log: l.print,
+	})
 	if err != nil {
-		return err
+		return fmt.Errorf("starting to watch: %w", err)
 	}
-	if len(targets) == 0 {
-		_, _ = fmt.Fprintln(out, "No projects tracked. Run `aimd track <file>` to get started.")
-		return nil
-	}
-
-	// Build the flat list of overlay files to watch, keyed by cleaned-abs path.
-	overlays, byKey := collectOverlays(storeDir, reg, targets, out)
-
-	debounce := time.Duration(debounceSecs) * time.Second
-
-	// syncer serializes syncs: OnSync may fire concurrently from per-project
-	// timer goroutines, but every project pushes to the single shared store, so
-	// its mutex funnels concurrent commits/pushes into one at-a-time sequence.
-	syncer := &watchSyncer{
-		storeDir:     storeDir,
-		machineName:  machineName,
-		registryPath: registryPath,
-		byKey:        byKey,
-		dryRun:       dryRun,
-		out:          out,
-	}
-	// syncOne returns the error so callers that need it (the shutdown sweep) can
-	// surface a failure as the command result. The live debounce path discards
-	// it after logging because the watcher stays alive and retries next event.
-	syncOne := syncer.sync
-	onSync := func(key string) {
-		_ = syncer.sync(key)
-	}
-
-	onChange := func(e watcher.Event) {
-		wf, ok := overlays[e.Path]
-		if !ok {
-			return
-		}
-		_, _ = fmt.Fprintf(out, "[%s] %s/%s modified — syncing in %s\n",
-			e.Time.Format("15:04:05"), wf.name, wf.rel, formatDebounce(debounce))
-	}
-
-	w, err := watcher.NewOld(watcher.OldConfig{Debounce: debounce, OnChange: onChange, OnSync: onSync})
-	if err != nil {
-		return fmt.Errorf("creating watcher: %w", err)
-	}
-
-	contributing := make(map[string]struct{})
-	for overlay, wf := range overlays {
-		if aerr := w.Add(overlay, wf.key); aerr != nil {
-			_, _ = fmt.Fprintf(out, "warning: not watching %s/%s: %v\n", wf.name, wf.rel, aerr)
-			continue
-		}
-		contributing[wf.key] = struct{}{}
-	}
-
-	// Header.
-	keys := make([]string, 0, len(targets))
-	for _, t := range targets {
-		keys = append(keys, t.key)
-	}
-	remote := resolveRemote(reg, keys)
-	_, _ = fmt.Fprintf(out, "aimd watch • %s → %s\n", machineName, remote)
-	watchedCount := len(overlays)
-	projectCount := len(contributing)
-	if projectCount == 0 {
-		projectCount = len(targets)
-	}
-	_, _ = fmt.Fprintf(out, "watching %d files across %d projects  (debounce: %s)\n",
-		watchedCount, projectCount, formatDebounce(debounce))
-
-	// Derive a cancellable context from OS signals. Cancelling ctx (via signal or
-	// the parent) makes Run flush pending timers before returning — the graceful
-	// shutdown path.
-	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
-
-	runErr := w.Run(sigCtx)
-
-	// Final dirty sweep on shutdown. w.Run's flush only covers projects with a
-	// pending debounce timer; a file written just before Ctrl-C can have its
-	// fsnotify event still queued (never debounced) when ctx cancellation wins
-	// Run's select. Sweep every watched project so any dirty overlay is synced
-	// before exit. Projects the flush already synced are clean here and skipped.
-	//
-	// Unlike the live path, shutdown has no retry: surface dirty-check and sync
-	// failures as the command result so a non-zero exit honestly reflects that the
-	// promised shutdown sync did not complete.
-	var sweepErr error
-	for key := range contributing {
-		dirty, derr := store.OverlayProjectDirty(storeDir, key)
-		if derr != nil {
-			_, _ = fmt.Fprintf(out, "[%s] error checking %s: %v\n", time.Now().Format("15:04:05"), key, derr)
-			sweepErr = errors.Join(sweepErr, derr)
-			continue
-		}
-		if !dirty {
-			continue
-		}
-		if serr := syncOne(key); serr != nil {
-			sweepErr = errors.Join(sweepErr, serr)
-		}
-	}
-
-	closeErr := w.Close()
-	_, _ = fmt.Fprintln(out, "aimd watch stopped")
-	return errors.Join(runErr, sweepErr, closeErr)
-}
-
-// watchSyncer runs one project sync at a time for the watch command. Its mutex
-// serializes the in-process timer goroutines; an exclusive store lock taken per
-// sync serializes against other aimd processes.
-type watchSyncer struct {
-	storeDir     string
-	machineName  string
-	registryPath string
-	byKey        map[string]projectTarget
-	dryRun       bool
-	out          io.Writer
-	mu           sync.Mutex
-}
-
-// sync performs one serialized project sync, printing the live-log lines. It
-// takes the exclusive store lock for the duration so a concurrent teardown
-// (aimd reset) and this watcher never mutate the store at once, and re-validates
-// the project against the on-disk registry under that lock so a project
-// forgotten since startup is dropped rather than re-committed.
-func (s *watchSyncer) sync(key string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	target, ok := s.byKey[key]
-	if !ok {
-		return nil
-	}
-
-	// If the store is busy (e.g. a reset is running), skip this sync and let the
-	// next change retry — the watcher must not die because the store is
-	// momentarily in use. A dry-run mutates nothing, so it skips the lock.
-	if !s.dryRun {
-		release, lockErr := lockStoreExclusive(s.storeDir)
-		if lockErr != nil {
-			_, _ = fmt.Fprintf(s.out, "[%s] store busy — skipping sync of %s for now\n",
-				time.Now().Format("15:04:05"), key)
-			return nil
-		}
-		defer release()
-	}
-
-	// Re-validate against the on-disk registry now that the lock is held: the
-	// startup snapshot can be stale. Sync the fresh entry, or drop the project
-	// entirely if it is gone — never re-commit state for a reset project.
-	freshReg, rerr := registry.LoadOrNew(s.registryPath)
-	if rerr != nil {
-		_, _ = fmt.Fprintf(s.out, "[%s] error reloading registry: %v\n", time.Now().Format("15:04:05"), rerr)
-		return fmt.Errorf("reloading registry: %w", rerr)
-	}
-	proj := freshReg.Projects[key]
-	if proj == nil {
-		_, _ = fmt.Fprintf(s.out, "[%s] %s is no longer tracked — skipping\n", time.Now().Format("15:04:05"), key)
-		return nil
-	}
-	name := proj.DisplayName
-	if name == "" {
-		name = filepath.Base(target.root)
-	}
-	localPath := target.root
-	if m, ok := proj.Machines[s.machineName]; ok && m.LocalPath != "" {
-		localPath = m.LocalPath
-	}
-	_, _ = fmt.Fprintf(s.out, "[%s] ↑ syncing %s...\n", time.Now().Format("15:04:05"), name)
-	if serr := syncProject(s.storeDir, key, name, proj, s.machineName, localPath, s.registryPath, s.dryRun, s.out); serr != nil {
-		_, _ = fmt.Fprintf(s.out, "[%s] error syncing %s: %v\n", time.Now().Format("15:04:05"), name, serr)
-		return serr
+	l.print(fmt.Sprintf("watching; a project is saved after %v without changes", quiet))
+	err = w.Run(ctx)
+	l.print("stopped")
+	if err != nil {
+		return fmt.Errorf("some changes are not saved: %w", err)
 	}
 	return nil
 }
 
-// collectOverlays builds the set of watchable overlay files keyed by their
-// cleaned absolute path, plus a key→target index for OnSync lookups. Overlay
-// files whose parent directory does not exist are skipped with a warning
-// (watcher.Add needs the parent dir to exist).
-func collectOverlays(storeDir string, reg *registry.Registry, targets []projectTarget, out io.Writer) (map[string]watchFile, map[string]projectTarget) {
-	overlays := make(map[string]watchFile)
-	byKey := make(map[string]projectTarget)
-	for _, t := range targets {
-		byKey[t.key] = t
-		proj := reg.Projects[t.key]
-		if proj == nil {
+// quietEngine returns an engine that never asks. Each use gets its own, because
+// saving and listing run side by side.
+func (a *app) quietEngine() (*engine.Engine, error) {
+	e, err := a.open()
+	if err == nil {
+		e.Store.Quiet = true
+	}
+	return e, err
+}
+
+func (a *app) targets(l *watchLog) ([]watcher.Target, error) {
+	e, err := a.quietEngine()
+	if err != nil {
+		return nil, err
+	}
+	known, err := e.Projects()
+	if err != nil {
+		return nil, err //nolint:wrapcheck // says what to do
+	}
+	var targets []watcher.Target
+	for _, k := range known {
+		if k.Root == "" {
 			continue
 		}
-		name := proj.DisplayName
-		if name == "" {
-			name = filepath.Base(t.root)
+		problem := ""
+		if k.Problem != nil {
+			problem = "not watched: " + k.Problem.Error()
+		} else {
+			targets = append(targets, watcher.Target{Key: k.Key, Root: k.Root, Tracked: k.Tracked, Except: k.Except})
 		}
-		for _, tf := range proj.Tracked {
-			overlay := filepath.Clean(filepath.Join(storeDir, "repos", t.key, tf.Path))
-			if abs, aerr := filepath.Abs(overlay); aerr == nil {
-				overlay = filepath.Clean(abs)
-			}
-			if _, serr := os.Stat(filepath.Dir(overlay)); serr != nil {
-				_, _ = fmt.Fprintf(out, "warning: skipping %s/%s — overlay directory missing\n", name, tf.Path)
-				continue
-			}
-			overlays[overlay] = watchFile{key: t.key, rel: tf.Path, name: name}
-		}
+		l.note(k.Name, "project", problem)
 	}
-	return overlays, byKey
+	return targets, nil
 }
 
-// formatDebounce renders a debounce duration compactly: whole minutes as "5m",
-// whole seconds under a minute as "30s", otherwise time.Duration's own string.
-func formatDebounce(d time.Duration) string {
-	switch {
-	case d >= time.Minute && d%time.Minute == 0:
-		return fmt.Sprintf("%dm", int(d/time.Minute))
-	case d > 0 && d < time.Minute && d%time.Second == 0:
-		return fmt.Sprintf("%ds", int(d/time.Second))
-	default:
-		return d.String()
+func (a *app) watchSave(l *watchLog, key string) error {
+	e, err := a.quietEngine()
+	if err != nil {
+		return err
 	}
+	record, err := home.LoadRecord(a.home)
+	if err != nil {
+		return fmt.Errorf("finding the project: %w", err)
+	}
+	place, ok := record.Projects[key]
+	if !ok {
+		return nil // forgotten meanwhile
+	}
+	p, _, err := e.ProjectFor(place.Path)
+	if err != nil {
+		return err //nolint:wrapcheck // says what to do
+	}
+	r, err := e.Save(p, "save")
+	if errors.Is(err, engine.ErrNotTracked) {
+		return nil // removed meanwhile
+	}
+	if what := changes(r.Result.Changed, r.Result.New, r.Result.Deleted); what != "" && r.Made {
+		l.print(p.Name + ": saved " + what)
+	}
+	if err != nil {
+		return err //nolint:wrapcheck // says what to do
+	}
+	push := ""
+	switch r.Push {
+	case history.Offline, history.Rejected:
+		push = "saves stay on this machine for now: " + oneLine(r.PushProblem)
+	case history.UnknownSaves:
+		push = "not pushed: your private store has saves this machine doesn't know. Run `aimd save` in a terminal to decide"
+	case history.Pushed, history.NothingToPush, history.NotPushed:
+	}
+	l.note("", "push", push)
+	l.attention(p.Name, r)
+	return nil
 }
 
-func init() {
-	watchCmd.Flags().BoolVar(&watchAll, "all", false, "Watch all registered projects, not just the current one")
-	watchCmd.Flags().IntVar(&watchDebounce, "debounce", 300, "Quiet period in seconds before syncing after a change")
-	rootCmd.AddCommand(watchCmd)
+// attention prints what a save could not do as usual.
+func (l *watchLog) attention(name string, r engine.Report) {
+	held := ""
+	if n := len(r.Result.Held) + len(r.Result.Skipped); n > 0 {
+		held = files(n) + " not saved, `aimd status` says why"
+	}
+	l.note(name, "held", held)
+	for about, paths := range map[string][]string{
+		"can be seen by Git, because a rule in this project's .gitignore shows it": r.Visible,
+		"is already in this project's Git, so it can't be hidden":                  r.InGit,
+	} {
+		text := ""
+		if len(paths) > 0 {
+			text = list(paths) + " " + about
+		}
+		l.note(name, about, text)
+	}
+	l.note(name, "warnings", strings.Join(r.Warnings, "; "))
+	var kept []string
+	for _, k := range r.Kept {
+		kept = append(kept, k.Where)
+	}
+	text := ""
+	if len(kept) > 0 {
+		text = "edits that came in during a restore are not saved. They are in " + list(kept)
+	}
+	l.note(name, "kept", text)
+}
+
+// watchLog prints lines with the time, and lasting problems only once.
+type watchLog struct {
+	a    *app
+	mu   sync.Mutex
+	last map[string]string
+}
+
+func (l *watchLog) print(s string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, _ = fmt.Fprintln(l.a.Out, time.Now().Format("15:04:05")+" "+output.Line(s))
+}
+
+// note prints text when it differs from the last one about the same thing.
+func (l *watchLog) note(name, about, text string) {
+	l.mu.Lock()
+	same := l.last[about+" "+name] == text
+	l.last[about+" "+name] = text
+	l.mu.Unlock()
+	if same || text == "" {
+		return
+	}
+	if name != "" {
+		text = name + ": " + text
+	}
+	l.print(text)
 }

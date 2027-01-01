@@ -7,9 +7,12 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/CyberSecAuto-Labs/aimd/internal/engine"
 	"github.com/CyberSecAuto-Labs/aimd/internal/testkit"
+
+	"github.com/CyberSecAuto-Labs/aimd/internal/lock"
 )
 
 var template = testkit.Template{Build: func(w *testkit.World) {
@@ -99,4 +102,64 @@ func TestSnapshot(t *testing.T) {
 	if !strings.HasSuffix(got["link"], " d/run") || got[".git/HEAD"] != "" || !strings.HasPrefix(got["d"], "d") {
 		t.Errorf("snapshot = %q", got)
 	}
+}
+
+func TestSaveElsewhere(t *testing.T) {
+	t.Parallel()
+	w := testkit.NewWorld(t)
+	w.Git.Write("notes/a", "1")
+	w.Track(w.Git, "notes")
+	w.SaveElsewhere(w.Git, "notes/a", "2")
+	if got := testkit.BranchFiles(t, w.Remote, w.Git.Key)["notes/a"]; got != "2" {
+		t.Errorf("on the remote: %q", got)
+	}
+	w.WantSaved(w.Git, map[string]string{"notes/a": "1"})
+}
+
+func TestHoldWatch(t *testing.T) {
+	t.Parallel()
+	w := testkit.NewWorld(t)
+	testkit.HoldWatch(t, w.StoreDir())
+	if running, err := lock.WatchRunning(w.StoreDir()); err != nil || !running {
+		t.Errorf("WatchRunning = %v, %v", running, err)
+	}
+}
+
+func TestHoldLock(t *testing.T) {
+	t.Parallel()
+	w := template.New(t)
+	testkit.HoldLock(t, w.StoreDir())
+	e := w.Engine()
+	e.LockWait = time.Millisecond
+	if _, err := e.Save(w.Project(e, w.Git), "save"); !lock.IsBusy(err) {
+		t.Errorf("Save = %v, want a busy store", err)
+	}
+}
+
+func TestStopAt(t *testing.T) {
+	t.Parallel()
+	w := template.New(t)
+	w.Git.Write("a", "2")
+	e := w.Engine()
+	save := func() error {
+		_, err := e.Save(w.Project(e, w.Git), "save")
+		return err //nolint:wrapcheck // compared below
+	}
+	step, err := testkit.StopAt(e, 0, save)
+	if step == "" || err != nil {
+		t.Fatalf("StopAt = %q, %v, want the first step", step, err)
+	}
+	w.WantSaved(w.Git, map[string]string{"a": "1"})
+	if step, err := testkit.StopAt(e, 1000, save); step != "" || err != nil {
+		t.Errorf("StopAt = %q, %v, want the whole save", step, err)
+	}
+	w.WantSaved(w.Git, map[string]string{"a": "2"})
+}
+
+func TestReopen(t *testing.T) {
+	t.Parallel()
+	w := template.New(t)
+	again := testkit.Reopen(t, filepath.Dir(w.Home), w.Git.Key, w.Plain.Key)
+	again.WantSaved(again.Git, map[string]string{"a": "1"})
+	again.WantSaved(again.Plain, map[string]string{"n/b": "1"})
 }

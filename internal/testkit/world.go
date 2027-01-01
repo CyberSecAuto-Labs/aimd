@@ -350,3 +350,16 @@ func Reopen(t testing.TB, base, gitKey, plainKey string) *World {
 		Plain: &Folder{T: t, Root: filepath.Join(base, "plain"), Key: plainKey},
 	}
 }
+
+// SaveElsewhere saves a file of a folder as another machine would: its commit is on
+// the remote, and this machine does not know it yet.
+func (w *World) SaveElsewhere(f *Folder, rel, content string) {
+	w.T.Helper()
+	other := filepath.Join(w.T.TempDir(), "store")
+	Git(w.T, filepath.Dir(other), "clone", "-q", w.Remote, other)
+	file := filepath.Join("projects", f.Key, "files", rel)
+	(&Folder{T: w.T, Root: other}).Write(file, content)
+	Git(w.T, other, "add", "--", file)
+	Git(w.T, other, "commit", "-q", "-m", "save\n\nAimd-Verb: save\nAimd-Machine: desktop")
+	Git(w.T, other, "push", "-q", "origin", "HEAD:main")
+}
