@@ -26,6 +26,7 @@ import (
 var (
 	ErrNoStore       = errors.New("there is no aimd store here yet")
 	ErrOldFormat     = errors.New("this store was written by an older version of aimd; start fresh with a new, empty private repository")
+	ErrForeign       = errors.New("this repository holds other files than aimd's, and may be one that others can read; use a new, empty private repository")
 	ErrOtherAddress  = errors.New("the store already belongs to another address")
 	ErrUnfinishedGit = errors.New("the store has an unfinished git operation; finish or abort it there first")
 	ErrNotOnMain     = errors.New("the store is not on its main branch")
@@ -174,7 +175,7 @@ func (s *Store) create() error {
 	if err != nil {
 		return err
 	}
-	if err := s.refuseOld(tip); err != nil {
+	if err := errors.Join(s.refuseOld(tip), s.refuseForeign(tip)); err != nil {
 		return err
 	}
 	// The clone made the branch already, unless the remote's default is another one.
@@ -290,8 +291,35 @@ func (s *Store) refuseOld(at CommitID) error {
 	return nil
 }
 
+// refuseForeign refuses a repository that holds something, but no project of aimd.
+func (s *Store) refuseForeign(at CommitID) error {
+	found, err := s.entries(at, "")
+	if err != nil || len(found) == 0 {
+		return err
+	}
+	for p, e := range found {
+		key, ok := strings.CutSuffix(strings.TrimPrefix(p, projects), "/"+infoName)
+		if !ok || !strings.HasPrefix(p, projects) || strings.Contains(key, "/") {
+			continue
+		}
+		data, err := s.ReadBlob(BlobID(e.id))
+		if err != nil {
+			return err
+		}
+		// Only whether aimd wrote it. Whether this version can read it is for later.
+		var info Info
+		if json.Unmarshal(data, &info) == nil && info.Format > 0 {
+			return nil
+		}
+	}
+	return ErrForeign
+}
+
 // BlobID returns the ID content has in the store, without saving it.
 func (s *Store) BlobID(content []byte) BlobID { return s.blobID(content) }
+
+// Address returns the address of the private repository.
+func (s *Store) Address() string { return s.address }
 
 // Dir returns the store's folder.
 func (s *Store) Dir() string { return s.dir }
