@@ -1,0 +1,6 @@
+# A file untracked inside a tracked folder is not saved any more, and stays hidden.
+untrack app notes/a 0
+edit app notes/a 0
+save app - 0
+restore app notes 0
+want app notes/a 1
