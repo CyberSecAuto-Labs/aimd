@@ -170,7 +170,7 @@ func TestSaveWarnsAboutFilesInGit(t *testing.T) {
 // A failed removal leaves the files in the store, so they stay hidden.
 func TestFailedRemove(t *testing.T) {
 	u := tracking(t)
-	(&testkit.Folder{T: t, Root: u.StoreDir()}).Write(".git/refs/heads/main.lock", "")
+	(&testkit.Folder{T: t, Root: u.StoreDir()}).Write(".git/refs/heads/main.lock/x", "")
 	out, err := u.run("remove", "--yes")
 	mustNotWork(t, out, err)
 	gitAdds(t, u, "src/main.go")
@@ -179,7 +179,7 @@ func TestFailedRemove(t *testing.T) {
 // What a command did before it failed is not kept quiet.
 func TestFailureAfterTheSave(t *testing.T) {
 	u := tracking(t)
-	(&testkit.Folder{T: t, Root: u.StoreDir()}).Write(".git/index.lock", "")
+	(&testkit.Folder{T: t, Root: u.StoreDir()}).Write(".git/index.lock/x", "")
 	out, err := u.run("untrack", "notes")
 	mustNotWork(t, out, err)
 	wantText(t, out, "Git can see", "git status")

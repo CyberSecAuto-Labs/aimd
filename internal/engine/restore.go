@@ -624,7 +624,8 @@ func (w *restoring) searchable() error {
 func (s *session) look(info history.Info, ask capture.Asker) (capture.Result, error) {
 	r, err := capture.Scan(capture.Input{
 		Dir: s.dir, Info: info, Last: s.last, Answers: s.record.Answers[s.p.Key], Ask: ask,
-		Write: func(b []byte) (history.BlobID, error) { return s.e.Store.BlobID(b), nil },
+		Unrestored: s.record.Projects[s.p.Key].Unrestored,
+		Write:      func(b []byte) (history.BlobID, error) { return s.e.Store.BlobID(b), nil },
 	})
 	if err != nil {
 		return r, fmt.Errorf("reading the tracked files: %w", err)
