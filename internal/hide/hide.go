@@ -139,6 +139,50 @@ func Searchable(d *projfs.Dir, r Rules) (Warnings, error) {
 	return warnings, errors.Join(d.StillThere())
 }
 
+// SearchProblems says why search may miss tracked files. It changes nothing.
+func SearchProblems(d *projfs.Dir, r Rules) (Warnings, error) {
+	r = r.asSpelled(d)
+	if !needsSearchFile(r, d.InGit()) {
+		return nil, nil
+	}
+	ours, _, err := ownsSearchFile(d)
+	if err != nil {
+		return nil, err
+	}
+	if !ours {
+		return Warnings{foreign}, nil
+	}
+	if d.InGit() {
+		if visible, err := Check(d.Path(), []string{searchFile}); err != nil {
+			return nil, err
+		} else if len(visible) > 0 {
+			return Warnings{errShown.Error()}, nil
+		}
+	}
+	all, err := searchRules(d.Path(), r, d.InGit())
+	if err != nil {
+		return nil, err
+	}
+	r.Closed = nil
+	want, err := searchRules(d.Path(), r, d.InGit())
+	if err != nil {
+		return nil, err
+	}
+	now, err := d.ReadShared(projfs.SearchFile)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", searchFile, err)
+	}
+	if _, have, _, _, err := splitBlock(string(now)); err != nil {
+		return nil, fmt.Errorf("%s: %w", searchFile, err)
+	} else if len(have) < len(want) || !slices.Equal(have[:len(want)], want) || slices.ContainsFunc(have[len(want):], func(closed string) bool {
+		// The next save adds what is missing here, but this leaves out too much.
+		return !slices.Contains(all, closed)
+	}) {
+		return Warnings{"the rules in .ignore for searching tracked files are out of date; the next save renews them"}, nil
+	}
+	return nil, nil
+}
+
 // setSearchEntry hides the root .ignore from git, or stops hiding it.
 func setSearchEntry(d *projfs.Dir, hidden bool) error {
 	if !d.InGit() {

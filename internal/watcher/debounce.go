@@ -7,15 +7,18 @@ import (
 )
 
 // Debouncer coalesces rapid Trigger calls per key into a single fire after a
-// quiet period. Each Trigger resets that key's timer. fire is invoked from
+// quiet period. Each Trigger resets that key's timer, but never beyond the longest
+// wait since the first one. fire is invoked from
 // the Debouncer's own goroutine (a time.AfterFunc goroutine) and must be safe to
 // call concurrently.
 type Debouncer struct {
-	delay time.Duration
-	fire  func(key string)
+	delay   time.Duration
+	longest time.Duration // 0 for no limit
+	fire    func(key string)
 
 	mu      sync.Mutex
 	pending map[string]*entry
+	firing  sync.WaitGroup // timers that went off and have not finished fire
 }
 
 // entry tracks one key's live timer plus a generation counter. The generation
@@ -24,15 +27,18 @@ type Debouncer struct {
 // callback runs without holding the lock for the duration of fire.
 type entry struct {
 	timer *time.Timer
+	first time.Time
 	gen   uint64
 }
 
 // NewDebouncer returns a Debouncer that calls fire(key) once delay elapses with
 // no further Trigger(key). A delay <= 0 fires almost immediately (on the next
-// scheduler tick) with no meaningful coalescing window.
-func NewDebouncer(delay time.Duration, fire func(key string)) *Debouncer {
+// scheduler tick) with no meaningful coalescing window. With constant calls it
+// still fires after longest, or never if that is 0.
+func NewDebouncer(delay, longest time.Duration, fire func(key string)) *Debouncer {
 	return &Debouncer{
 		delay:   delay,
+		longest: longest,
 		fire:    fire,
 		pending: make(map[string]*entry),
 	}
@@ -50,12 +56,16 @@ func (d *Debouncer) Trigger(key string) {
 		e.timer.Stop()
 		e.gen++
 	} else {
-		e = &entry{}
+		e = &entry{first: time.Now()}
 		d.pending[key] = e
 	}
 
 	gen := e.gen
-	e.timer = time.AfterFunc(d.delay, func() {
+	delay := d.delay
+	if d.longest > 0 {
+		delay = max(0, min(delay, d.longest-time.Since(e.first)))
+	}
+	e.timer = time.AfterFunc(delay, func() {
 		d.onTimer(key, gen)
 	})
 }
@@ -72,7 +82,9 @@ func (d *Debouncer) onTimer(key string, gen uint64) {
 		return
 	}
 	delete(d.pending, key)
+	d.firing.Add(1)
 	d.mu.Unlock()
+	defer d.firing.Done()
 
 	d.fire(key)
 }
@@ -91,7 +103,7 @@ func (d *Debouncer) Pending() []string {
 }
 
 // Flush stops all timers and fires each pending key once, synchronously, now.
-// It fires keys in sorted order. fire is invoked without holding the lock so it
+// It fires keys in sorted order, and waits for those that were firing already. fire is invoked without holding the lock so it
 // cannot deadlock against an in-flight timer callback or the Debouncer itself.
 func (d *Debouncer) Flush() {
 	d.mu.Lock()
@@ -108,6 +120,7 @@ func (d *Debouncer) Flush() {
 	for _, k := range keys {
 		d.fire(k)
 	}
+	d.firing.Wait()
 }
 
 // Stop stops all timers without firing, dropping every pending key.

@@ -152,7 +152,8 @@ func (d *Dir) stagePlace() (*os.File, string) {
 	return d.root, PlainStaging
 }
 
-// openStage opens the staging folder. Without create, a missing one is an error.
+// openStage opens the staging folder. Without create, a missing one is an error. Only
+// what may change it lets Close remove it: another aimd may be about to use it.
 func (d *Dir) openStage(create bool) (*os.File, error) {
 	base, name := d.stagePlace()
 	if create {
@@ -164,7 +165,7 @@ func (d *Dir) openStage(create bool) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	d.staged = true
+	d.staged = d.staged || create
 	return stage, nil
 }
 

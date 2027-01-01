@@ -142,6 +142,8 @@ func fields(out []byte) []string {
 
 func git(root string, in []byte, args ...string) ([]byte, error) {
 	cmd := gitcmd.Command(append([]string{"-C", root}, args...)...)
+	// A partial clone would otherwise download what is missing, just for a look.
+	cmd.Env = append(cmd.Env, "GIT_NO_LAZY_FETCH=1")
 	cmd.Stdin = strings.NewReader(string(in))
 	var stderr strings.Builder
 	cmd.Stderr = &stderr

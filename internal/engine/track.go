@@ -43,9 +43,11 @@ func (e *Engine) Track(paths []string) (Report, error) {
 	}
 	r, err := s.save(info, "track", false)
 	if err == nil && s.p.Git {
-		if r.OnBranches, err = hide.OnOtherBranches(s.p.Root, info.Tracked); err != nil {
+		var unread []string
+		if r.OnBranches, unread, err = hide.OnOtherBranches(s.p.Root, info.Tracked); err != nil {
 			err = fmt.Errorf("saved, but looking at the project's other branches failed: %w", err)
 		}
+		r.Warnings = append(r.Warnings, unreadBranches(unread)...)
 	}
 	return r, err
 }

@@ -14,7 +14,7 @@ func TestDebouncer_FiresAfterQuietPeriod(t *testing.T) {
 	t.Parallel()
 
 	fired := make(chan string, 8)
-	d := NewDebouncer(50*time.Millisecond, func(key string) { fired <- key })
+	d := NewDebouncer(50*time.Millisecond, 0, func(key string) { fired <- key })
 	t.Cleanup(d.Stop)
 
 	d.Trigger("proj")
@@ -41,7 +41,7 @@ func TestDebouncer_ResetOnNewEvent(t *testing.T) {
 
 	const delay = 75 * time.Millisecond
 	fired := make(chan string, 8)
-	d := NewDebouncer(delay, func(key string) { fired <- key })
+	d := NewDebouncer(delay, 0, func(key string) { fired <- key })
 	t.Cleanup(d.Stop)
 
 	d.Trigger("proj")
@@ -86,7 +86,7 @@ func TestDebouncer_PerKeyIsolation(t *testing.T) {
 	t.Parallel()
 
 	fired := make(chan string, 8)
-	d := NewDebouncer(50*time.Millisecond, func(key string) { fired <- key })
+	d := NewDebouncer(50*time.Millisecond, 0, func(key string) { fired <- key })
 	t.Cleanup(d.Stop)
 
 	d.Trigger("a")
@@ -114,7 +114,7 @@ func TestDebouncer_Flush(t *testing.T) {
 	var mu sync.Mutex
 	var got []string
 	// Long delay so timers never fire on their own during the test.
-	d := NewDebouncer(time.Hour, func(key string) {
+	d := NewDebouncer(time.Hour, 0, func(key string) {
 		mu.Lock()
 		got = append(got, key)
 		mu.Unlock()
@@ -144,7 +144,7 @@ func TestDebouncer_StopDropsPending(t *testing.T) {
 	t.Parallel()
 
 	fired := make(chan string, 8)
-	d := NewDebouncer(time.Hour, func(key string) { fired <- key })
+	d := NewDebouncer(time.Hour, 0, func(key string) { fired <- key })
 
 	d.Trigger("a")
 	d.Trigger("b")
@@ -164,7 +164,7 @@ func TestDebouncer_StopDropsPending(t *testing.T) {
 func TestDebouncer_PendingSorted(t *testing.T) {
 	t.Parallel()
 
-	d := NewDebouncer(time.Hour, func(string) {})
+	d := NewDebouncer(time.Hour, 0, func(string) {})
 	t.Cleanup(d.Stop)
 
 	d.Trigger("c")
@@ -174,4 +174,28 @@ func TestDebouncer_PendingSorted(t *testing.T) {
 	if pending := d.Pending(); !reflect.DeepEqual(pending, []string{"a", "b", "c"}) {
 		t.Fatalf("Pending() = %v, want sorted [a b c]", pending)
 	}
+}
+
+// Whoever flushes before exiting must not miss a key whose timer went off just now.
+func TestDebouncer_FlushWaitsForAFiringTimer(t *testing.T) {
+	t.Parallel()
+
+	started, release, flushed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	d := NewDebouncer(time.Millisecond, 0, func(string) {
+		close(started)
+		<-release
+	})
+	d.Trigger("a")
+	<-started
+	go func() {
+		d.Flush()
+		close(flushed)
+	}()
+	select {
+	case <-flushed:
+		t.Error("Flush returned while a key was still firing")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	<-flushed
 }

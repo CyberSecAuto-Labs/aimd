@@ -123,7 +123,7 @@ func RunWatch(ctx context.Context, storeDir, machineName string, debounceSecs in
 			e.Time.Format("15:04:05"), wf.name, wf.rel, formatDebounce(debounce))
 	}
 
-	w, err := watcher.New(watcher.Config{Debounce: debounce, OnChange: onChange, OnSync: onSync})
+	w, err := watcher.NewOld(watcher.OldConfig{Debounce: debounce, OnChange: onChange, OnSync: onSync})
 	if err != nil {
 		return fmt.Errorf("creating watcher: %w", err)
 	}

@@ -22,14 +22,15 @@ type search struct {
 
 // OnOtherBranches returns the tracked paths that switching to another branch would
 // replace without a warning, with the names of those branches. That is so if the
-// branch has the path itself, or a file where the path has a folder.
-func OnOtherBranches(root string, tracked []history.Tracked) (map[string][]string, error) {
+// branch has the path itself, or a file where the path has a folder. unread has the
+// branches that a partial clone lacks the folders of.
+func OnOtherBranches(root string, tracked []history.Tracked) (found map[string][]string, unread []string, err error) {
 	if len(tracked) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	out, err := git(root, nil, "for-each-ref", "--format=%(HEAD)%(symref)%00%(refname:short)%00%(tree)", "refs/heads", "refs/remotes")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var todo []search
 	for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
@@ -41,15 +42,19 @@ func OnOtherBranches(root string, tracked []history.Tracked) (map[string][]strin
 			todo = append(todo, search{path: t.Path, branch: f[1], tree: f[2], rest: strings.Split(t.Path, "/")})
 		}
 	}
-	found := map[string][]string{}
+	found = map[string][]string{}
 	for len(todo) > 0 { // one level of folders at a time, on all branches at once
 		trees, err := readTrees(root, todo)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		var next []search
 		for _, s := range todo {
-			for _, e := range trees[s.tree] {
+			entries, have := trees[s.tree]
+			if !have && !slices.Contains(unread, s.branch) {
+				unread = append(unread, s.branch)
+			}
+			for _, e := range entries {
 				if !sameName(e.name, s.rest[0]) {
 					continue
 				}
@@ -65,7 +70,8 @@ func OnOtherBranches(root string, tracked []history.Tracked) (map[string][]strin
 	for _, branches := range found {
 		slices.Sort(branches)
 	}
-	return found, nil
+	slices.Sort(unread)
+	return found, unread, nil
 }
 
 func sameName(a, b string) bool {
@@ -77,6 +83,7 @@ type treeEntry struct {
 	folder   bool
 }
 
+// readTrees returns the trees that the repository has.
 func readTrees(root string, searches []search) (map[string][]treeEntry, error) {
 	ids := map[string]bool{}
 	for _, s := range searches {
@@ -91,6 +98,10 @@ func readTrees(root string, searches []search) (map[string][]treeEntry, error) {
 	for range ids {
 		head, rest, ok := bytes.Cut(out, []byte("\n"))
 		f := strings.Fields(string(head))
+		if ok && len(f) == 2 && f[1] == "missing" {
+			out = rest
+			continue
+		}
 		if !ok || len(f) != 3 || f[1] != "tree" {
 			return nil, fmt.Errorf("git cannot read a folder of another branch: %s", head)
 		}

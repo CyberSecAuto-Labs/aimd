@@ -460,7 +460,7 @@ func TestOnOtherBranches(t *testing.T) {
 	testkit.Git(t, r.root, "commit", "-qm", "2")
 	testkit.Git(t, r.root, "update-ref", "refs/remotes/origin/dev", "HEAD")
 	testkit.Git(t, r.root, "switch", "-q", "main")
-	got, err := hide.OnOtherBranches(r.root, files("AGENTS.md", "notes/", "other"))
+	got, _, err := hide.OnOtherBranches(r.root, files("AGENTS.md", "notes/", "other"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -471,10 +471,10 @@ func TestOnOtherBranches(t *testing.T) {
 	// The branch in use is not another branch.
 	testkit.Git(t, r.root, "switch", "-q", "feature/x")
 	testkit.Git(t, r.root, "update-ref", "-d", "refs/remotes/origin/dev")
-	if got, err := hide.OnOtherBranches(r.root, files("AGENTS.md")); err != nil || len(got) != 0 {
+	if got, unread, err := hide.OnOtherBranches(r.root, files("AGENTS.md")); err != nil || len(got)+len(unread) != 0 {
 		t.Errorf("OnOtherBranches = %q, %v", got, err)
 	}
-	if got, err := hide.OnOtherBranches(newRepo(t).root, files("AGENTS.md")); err != nil || len(got) != 0 {
+	if got, unread, err := hide.OnOtherBranches(newRepo(t).root, files("AGENTS.md")); err != nil || len(got)+len(unread) != 0 {
 		t.Errorf("in an empty repository: %q, %v", got, err)
 	}
 }
