@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -24,6 +25,8 @@ import (
 type Config struct {
 	// Projects returns what to watch. It is read again on every sweep.
 	Projects func() ([]Target, error)
+	// Changed is a file that changes when Projects has something new, "" for none.
+	Changed string
 	// Save saves one project. It is never called twice at a time. After an error it is
 	// called again later.
 	Save func(key string) error
@@ -107,6 +110,12 @@ func (w *Watcher) run(ctx context.Context) error {
 		failed = w.save()
 	}()
 
+	if w.cfg.Changed != "" {
+		// Its folder, because the file is replaced each time.
+		if err := w.fs.Add(filepath.Dir(w.cfg.Changed)); err != nil {
+			w.cfg.Log(fmt.Sprintf("new projects are only noticed every %v: %v", w.cfg.Sweep, err))
+		}
+	}
 	w.sweep()
 	ticks := w.ticks
 	if ticks == nil {
@@ -204,6 +213,18 @@ func (w *Watcher) renew() {
 	w.rewatch()
 }
 
+// reread reads the list of projects again, and has those saved that are new or have
+// other paths now.
+func (w *Watcher) reread() {
+	before := w.targets
+	w.renew()
+	for _, t := range w.targets {
+		if !slices.ContainsFunc(before, func(old Target) bool { return reflect.DeepEqual(old, t) }) {
+			w.wait.Trigger(t.Key)
+		}
+	}
+}
+
 // rewatch watches the folders of the known projects, and no others.
 func (w *Watcher) rewatch() {
 	wanted := map[string]bool{}
@@ -285,6 +306,10 @@ func (w *Watcher) forget(dir string) {
 }
 
 func (w *Watcher) event(e fsnotify.Event) {
+	if e.Name == w.cfg.Changed && !e.Has(fsnotify.Remove|fsnotify.Rename) {
+		w.reread()
+		return
+	}
 	if e.Has(fsnotify.Rename | fsnotify.Remove) {
 		if _, ok := w.folders[e.Name]; ok {
 			w.forget(e.Name)
