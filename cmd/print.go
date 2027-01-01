@@ -38,8 +38,8 @@ func (a *app) prompt(question string) {
 }
 
 // notTracked says how to start, for a project without tracked files.
-func (a *app) notTracked(p engine.Project) {
-	a.plain("Nothing is tracked in %s yet. Run `aimd track <path>` to start.", p.Name)
+func (a *app) notTracked(name string) {
+	a.plain("Nothing is tracked in %s yet. Run `aimd track <path>` to start.", name)
 }
 
 // dry ends the output of a dry run.
@@ -153,12 +153,15 @@ func (a *app) pushed(state history.PushState, problem string) {
 	case history.Pushed:
 		a.ok("Pushed to your private store")
 	case history.Offline, history.Rejected:
-		a.warn("Not pushed, the next save tries again: %s", strings.TrimSpace(problem))
+		a.warn("Not pushed, the next save tries again: %s", oneLine(problem))
 	case history.UnknownSaves:
 		a.warn("Not pushed: your private store has saves this machine doesn't know. Run `aimd save` to decide")
 	case history.NotPushed, history.NothingToPush:
 	}
 }
+
+// oneLine joins the lines of a message of git.
+func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 // attention prints what a save could not do as usual.
 func (a *app) attention(r engine.Report) {

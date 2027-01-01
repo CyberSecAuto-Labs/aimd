@@ -54,7 +54,7 @@ func (a *app) restore(e *engine.Engine, args []string, version string) error {
 	}
 	r, err := e.Restore(p, req)
 	if errors.Is(err, engine.ErrNotTracked) {
-		a.notTracked(p)
+		a.notTracked(p.Name)
 		return nil
 	}
 	a.restored(r, len(args) > 0, err != nil)

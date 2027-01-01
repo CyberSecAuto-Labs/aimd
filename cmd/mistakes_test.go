@@ -156,6 +156,7 @@ func TestUntrackEverythingAsks(t *testing.T) {
 	}
 	gitAdds(t, u, "src/main.go")
 	u.ok("untrack", ".", "--yes")
+	wantLines(t, u.ok("status"), "Nothing is tracked in app yet. Run `aimd track <path>` to start.")
 	gitAdds(t, u, nothingHidden...)
 }
 

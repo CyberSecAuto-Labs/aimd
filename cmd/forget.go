@@ -88,8 +88,9 @@ machine, and forget those projects. Run it before uninstalling aimd. All files s
 where they are, and Git can see them afterwards. Your private repository is not
 changed.
 
-With --remote, also empty your private repository, with its whole history. This cannot
-be undone, so you have to type its address; --yes is not enough.`,
+With --remote, also replace the main branch of your private repository with an empty
+one. This cannot be undone, so you have to type its address; --yes is not enough. Other
+branches there, and the stores of your other machines, keep what they have.`,
 		Args: cobra.NoArgs,
 		RunE: func(*cobra.Command, []string) error {
 			e, err := a.openToWrite()
@@ -99,7 +100,7 @@ be undone, so you have to type its address; --yes is not enough.`,
 			return a.reset(e, remote)
 		},
 	})
-	c.Flags().BoolVar(&remote, "remote", false, "Also empty your private repository, with its history")
+	c.Flags().BoolVar(&remote, "remote", false, "Also empty the main branch of your private repository")
 	return c
 }
 

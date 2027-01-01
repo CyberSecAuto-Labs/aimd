@@ -44,7 +44,7 @@ func (a *app) doctor(e *engine.Engine, all bool) error {
 	a.ok("the private store is in order: %s", a.store)
 	a.info("saves are pushed to %s", redact.URL(c.Remote))
 	if err := e.Store.Reachable(); err != nil {
-		a.warn("your private repository cannot be reached: %v", err)
+		a.warn("your private repository cannot be reached: %s", oneLine(err.Error()))
 	} else {
 		a.ok("your private repository can be reached")
 	}
@@ -95,7 +95,7 @@ func (a *app) examine(e *engine.Engine, k engine.Known) bool {
 	}
 	st, err := e.Status(k.Project)
 	if errors.Is(err, engine.ErrNotTracked) {
-		a.notTracked(k.Project)
+		a.notTracked(k.Name)
 		return len(links) == 0
 	}
 	if err != nil {

@@ -47,7 +47,7 @@ func (a *app) saveHere(e *engine.Engine) error {
 	}
 	r, err := e.Save(p, "save")
 	if errors.Is(err, engine.ErrNotTracked) {
-		a.notTracked(p)
+		a.notTracked(p.Name)
 		return a.publish(e)
 	}
 	if err != nil {

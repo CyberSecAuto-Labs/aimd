@@ -106,6 +106,9 @@ func TestSaveOffline(t *testing.T) {
 	u.Git.Write("AGENTS.md", "2")
 	out := u.ok("save")
 	wantText(t, out, "✓ Saved 1 changed\n⚠ Not pushed, the next save tries again: ")
+	if strings.Contains(out, "?") { // what becomes of a line break
+		t.Errorf("printed:\n%s", out)
+	}
 	wantText(t, u.ok("status"), "1 save is not pushed yet")
 }
 

@@ -42,7 +42,7 @@ takes. With -v, also show on which machine and with which command they were save
 			}
 			n, err := a.log(e, p.Key, rel, limit)
 			if err == nil && n == 0 && rel == "" {
-				a.notTracked(p)
+				a.notTracked(p.Name)
 			} else if err == nil && n == 0 {
 				a.plain("There is no saved version of %s", rel)
 			}
