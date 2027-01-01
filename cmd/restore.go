@@ -85,7 +85,7 @@ func (a *app) restored(r engine.RestoreReport, asked, failed bool) {
 			a.ok("%s %s from %s", word, p, ago(r.When))
 		}
 	}
-	if len(r.Restored)+len(r.Unsaved)+len(r.InGit) == 0 && r.Source != "" && !failed {
+	if len(r.Restored)+len(r.Unsaved)+len(r.InGit) == 0 && (!asked || len(r.LeftAlone) == 0) && r.Source != "" && !failed {
 		if asked {
 			a.ok("Nothing to restore: the files are the same as in that version")
 		} else {
