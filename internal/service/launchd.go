@@ -99,6 +99,10 @@ func (l launchd) unload(name string) error {
 	}
 }
 
+// enabled does not ask whether the user has switched the service off by hand, because
+// launchctl says that only in a text for people.
+func (launchd) enabled(string) bool { return true }
+
 func (launchd) removed(string) error { return nil }
 
 func (l launchd) pid(name string) (int, error) {

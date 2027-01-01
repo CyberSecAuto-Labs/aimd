@@ -38,7 +38,8 @@ type Definition struct {
 
 // State is what the system says about a service.
 type State struct {
-	Installed bool // starts at login
+	Installed bool // there is a definition
+	AtLogin   bool // the system starts it at the next login
 	Running   bool
 	PID       int
 	Program   string
@@ -58,6 +59,8 @@ type system interface {
 	load(name, path string) error
 	// unload stops a service and waits for its end. It may be stopped already.
 	unload(name string) error
+	// enabled reports whether a service with a definition starts at login.
+	enabled(name string) bool
 	// removed is called after the definition is gone.
 	removed(name string) error
 	// pid is 0 if the service does not run.
@@ -173,17 +176,20 @@ func (s *Service) Stop() error {
 	return s.sys.removed(s.name)
 }
 
-// State asks the system about the service.
+// State asks the system about the service. If that gives no answer, the error comes with
+// what the definition says.
 func (s *Service) State() (State, error) {
 	b, err := s.read()
 	if err != nil {
 		return State{}, err
 	}
-	pid, err := s.sys.pid(s.name)
-	if err != nil {
-		return State{}, err
+	st := State{Installed: b != nil, Program: s.sys.program(b)}
+	if st.PID, err = s.sys.pid(s.name); err != nil {
+		return st, err
 	}
-	return State{Installed: b != nil, Running: pid != 0, PID: pid, Program: s.sys.program(b)}, nil
+	st.Running = st.PID != 0
+	st.AtLogin = st.Installed && s.sys.enabled(s.name)
+	return st, nil
 }
 
 // Check refuses what cannot be written down safely: a line break would start another
