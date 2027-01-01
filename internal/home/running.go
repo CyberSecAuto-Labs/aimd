@@ -12,6 +12,8 @@ import (
 type Running struct {
 	PID     int    `json:"pid"`
 	Version string `json:"version"`
+	// Problem is why it cannot save anything at the moment.
+	Problem string `json:"problem,omitempty"`
 	// Unsaved is why its last save failed, once it has ended.
 	Unsaved string `json:"unsaved,omitempty"`
 }
