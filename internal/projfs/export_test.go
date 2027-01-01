@@ -21,3 +21,15 @@ func (d *Dir) MountAt(path string) {
 		return at, err
 	}
 }
+
+// BeforeExchange runs f once, at the last moment before two files change places.
+func (d *Dir) BeforeExchange(f func()) {
+	swap := d.exchange
+	d.exchange = func(fromDir int, from string, toDir int, to string) error {
+		if f != nil {
+			f()
+			f = nil
+		}
+		return swap(fromDir, from, toDir, to)
+	}
+}

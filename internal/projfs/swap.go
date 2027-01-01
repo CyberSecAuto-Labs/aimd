@@ -42,6 +42,7 @@ type Note struct {
 type diskNote struct {
 	Note
 	Staged uint64 `json:"staged"`
+	Exec   bool   `json:"exec,omitempty"`
 }
 
 // Outcome is what Replace displaced.
@@ -97,11 +98,14 @@ func (d *Dir) Replace(rel string, c Content, p history.Proof, verify func(histor
 	if err := d.step("swap"); err != nil {
 		return Outcome{}, err
 	}
-	if err := d.ready(rel, parent); err != nil {
+	if err := errors.Join(d.ready(rel, parent), stillFile(parent, name, rel)); err != nil {
 		return Outcome{}, errors.Join(err, it.remove())
 	}
 	if err := d.exchange(int(it.dir.Fd()), contentF, int(parent.Fd()), name); err != nil {
 		return Outcome{}, errors.Join(fmt.Errorf("replacing %s: %w", rel, err), it.remove())
+	}
+	if err := stillFile(it.dir, contentF, rel); err != nil && d.swapBack(it, parent, name, c) {
+		return Outcome{}, errors.Join(err, it.remove())
 	}
 	if err := d.step("swapped"); err != nil {
 		return Outcome{}, err
@@ -111,11 +115,7 @@ func (d *Dir) Replace(rel string, c Content, p history.Proof, verify func(histor
 	if err := it.startDay(d.now()); err != nil {
 		return out, err
 	}
-	mode := newMode(c.Exec)
-	if st, err := lstatat(it.dir, contentF); err == nil && kindOf(uint32(st.Mode)) == File { //nolint:unconvert // the type differs between systems
-		mode = likeMode(os.FileMode(st.Mode)&0o777, c.Exec)
-	}
-	if err := it.file.Chmod(mode); err != nil {
+	if err := takeMode(it.file, it.dir, c.Exec); err != nil {
 		return out, fmt.Errorf("setting permissions of %s: %w", rel, err)
 	}
 	if err := errors.Join(flush(it.file), flushFolder(parent), flushFolder(it.dir)); err != nil {
@@ -130,6 +130,72 @@ func (d *Dir) Replace(rel string, c Content, p history.Proof, verify func(histor
 		out.Displaced = &displaced
 	}
 	return out, d.stillAt(rel, parent)
+}
+
+// takeMode gives a new file the permissions of the one it displaced, which is in dir.
+func takeMode(f, dir *os.File, exec bool) error {
+	mode := newMode(exec)
+	if st, err := lstatat(dir, contentF); err == nil && kindOf(uint32(st.Mode)) == File { //nolint:unconvert // the type differs between systems
+		mode = likeMode(os.FileMode(st.Mode)&0o777, exec)
+	}
+	return f.Chmod(mode) //nolint:wrapcheck // the caller knows the file's real name
+}
+
+// finishMode does what a restore stopped right after the swap could not do. A file that
+// was replaced or given other permissions since is left alone, and so is an executable
+// one: without that, it still differs from the version, so the next restore replaces it.
+func (d *Dir) finishMode(dir *os.File, l Leftover) error {
+	if l.exec {
+		return nil
+	}
+	parent, name, err := d.openParent(l.Note.Path, false)
+	if err != nil {
+		return nil //nolint:nilerr // it is not there any more
+	}
+	defer func() { _ = parent.Close() }()
+	fd, err := openat(int(parent.Fd()), name, unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil //nolint:nilerr // it is not there any more
+	}
+	f := os.NewFile(uintptr(fd), filepath.Join(parent.Name(), name))
+	defer func() { _ = f.Close() }()
+	st, err := stat(f)
+	if err != nil || st.Ino != l.staged || os.FileMode(st.Mode)&0o777 != newMode(false) {
+		return err
+	}
+	if err := takeMode(f, dir, false); err != nil {
+		return fmt.Errorf("setting permissions of %s: %w", l.Note.Path, err)
+	}
+	return nil
+}
+
+// stillFile returns an error if something else than a file is there by now.
+func stillFile(dir *os.File, name, rel string) error {
+	st, err := lstatat(dir, name)
+	if err != nil {
+		return err
+	}
+	if kind := kindOf(uint32(st.Mode)); kind != File { //nolint:unconvert // the type differs between systems
+		return fmt.Errorf("there is a %s at %s now: %w", kind, rel, ErrNotFile)
+	}
+	return nil
+}
+
+// swapBack undoes a swap that took something else than a file out of the project. It
+// returns false if that is not possible without taking an edit away.
+func (d *Dir) swapBack(it *item, parent *os.File, name string, c Content) bool {
+	own, err := stat(it.file)
+	if err != nil {
+		return false
+	}
+	now, err := lstatat(parent, name)
+	if err != nil || now.Ino != own.Ino {
+		return false
+	}
+	if content, err := d.readIn(parent, name, SizeLimit); err != nil || !bytes.Equal(content.Bytes, c.Bytes) {
+		return false
+	}
+	return d.exchange(int(it.dir.Fd()), contentF, int(parent.Fd()), name) == nil
 }
 
 // ready makes the last checks before a file is put into the project.
@@ -250,7 +316,7 @@ func (it *item) fill(d *Dir, c Content, n Note) error {
 		return errors.Join(err, it.remove())
 	}
 	n.ID = it.id
-	data, err := json.Marshal(diskNote{Note: n, Staged: st.Ino})
+	data, err := json.Marshal(diskNote{Note: n, Staged: st.Ino, Exec: c.Exec})
 	if err != nil {
 		return errors.Join(fmt.Errorf("writing the note: %w", err), it.remove())
 	}
@@ -385,6 +451,8 @@ type Leftover struct {
 	Content *Content // nil when it is not an ordinary file, or not a readable one
 	damaged bool
 	since   time.Time // of the swap, zero if that is not known
+	staged  uint64    // the inode of the file that was prepared, 0 if that is not known
+	exec    bool      // the prepared file is executable
 	id      string
 }
 
@@ -433,7 +501,6 @@ func (d *Dir) leftover(stage *os.File, id string) (Leftover, error) {
 	defer func() { _ = dir.Close() }()
 	l := Leftover{id: id, Where: filepath.Join(dir.Name(), contentF)}
 
-	staged := uint64(0)
 	note, noteErr := d.readIn(dir, noteF, 1<<20)
 	switch {
 	case noteErr != nil: // also when there is none
@@ -443,7 +510,7 @@ func (d *Dir) leftover(stage *os.File, id string) (Leftover, error) {
 		if err := json.Unmarshal(note.Bytes, &n); err != nil || n.ID != id || n.Staged == 0 {
 			l.damaged = true
 		}
-		l.Note, staged = n.Note, n.Staged
+		l.Note, l.staged, l.exec = n.Note, n.Staged, n.Exec
 	}
 	if b, err := readAll(dir, sinceF); err == nil {
 		l.since, _ = time.Parse(time.RFC3339Nano, string(b)) // zero if damaged
@@ -469,8 +536,10 @@ func (d *Dir) leftover(stage *os.File, id string) (Leftover, error) {
 	if err != nil {
 		return l, err
 	}
-	// An empty file without a good note is what an interrupted preparation leaves.
-	l.Swapped = st.Ino != staged && (!l.damaged || st.Size > 0)
+	// An empty file without a good note is what an interrupted preparation leaves,
+	// unless the time of a swap is beside it.
+	_, sinceErr := lstatat(dir, sinceF)
+	l.Swapped = st.Ino != l.staged && (!l.damaged || st.Size > 0 || sinceErr == nil)
 	if c, err := d.readIn(dir, name, SizeLimit); err == nil {
 		l.Content = &c
 	}
@@ -507,6 +576,9 @@ func (d *Dir) Discard(l Leftover, p history.Proof, verify func(history.Proof) er
 	}
 	if l.since.IsZero() {
 		// Stopped right after the swap, whenever that was.
+		if err := d.finishMode(it.dir, l); err != nil {
+			return err
+		}
 		if err := unix.Unlinkat(int(it.dir.Fd()), sinceF, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 			return fmt.Errorf("%s: %w", l.Where, err)
 		}
