@@ -232,7 +232,7 @@ func (s *Store) RefreshCopies() error {
 		return err
 	}
 	attributes := filepath.Join(s.dir, ".git", "info", "attributes")
-	if err := os.MkdirAll(filepath.Dir(attributes), 0o700); err != nil {
+	if err := os.Mkdir(filepath.Dir(attributes), 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("refreshing the readable copies: %w", err)
 	}
 	if err := os.WriteFile(attributes, []byte(rawBytes), 0o600); err != nil {
