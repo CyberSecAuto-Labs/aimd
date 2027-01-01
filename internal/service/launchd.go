@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"html"
 	"maps"
 	"os"
 	"os/exec"
@@ -56,18 +57,15 @@ func (launchd) render(name string, d Definition) []byte {
 }
 
 func (launchd) program(definition []byte) string {
-	_, after, found := bytes.Cut(definition, []byte("<key>ProgramArguments</key>"))
-	if !found {
+	m := firstArgument.FindSubmatch(definition)
+	if m == nil {
 		return ""
 	}
-	var args struct {
-		Strings []string `xml:"string"`
-	}
-	if err := xml.Unmarshal(after, &args); err != nil || len(args.Strings) == 0 {
-		return ""
-	}
-	return args.Strings[0]
+	return html.UnescapeString(string(m[1]))
 }
+
+// firstArgument matches what render writes, which needs no reader for all of XML.
+var firstArgument = regexp.MustCompile(`<key>ProgramArguments</key>\s*<array>\s*<string>([^<]*)</string>`)
 
 // domain is where the services of the user live who is logged in at the screen.
 func domain() string { return fmt.Sprintf("gui/%d", os.Getuid()) }

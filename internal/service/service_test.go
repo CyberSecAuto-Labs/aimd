@@ -141,6 +141,27 @@ func TestWhatCannotBeWrittenIsRefused(t *testing.T) {
 	}
 }
 
+// systemd accepts almost anything in a setting, but not in the path of the program.
+func TestProgramThatSystemdCannotRun(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", "")
+	standIn(t, "systemctl", "echo 0")
+	s, err := on("linux", "/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, program := range []string{`/a"b/aimd`, `/a'b/aimd`, `/a\b/aimd`} {
+		d := example
+		d.Program = program
+		if err := s.Start(d); err == nil || !strings.Contains(err.Error(), "move aimd") {
+			t.Errorf("%s: %v", program, err)
+		}
+	}
+	if _, err := os.Stat(s.Path()); err == nil {
+		t.Error("a definition was written")
+	}
+}
+
 func TestNames(t *testing.T) {
 	user := t.TempDir()
 	t.Setenv("HOME", user)
