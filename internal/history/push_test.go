@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/CyberSecAuto-Labs/aimd/internal/history"
 	"github.com/CyberSecAuto-Labs/aimd/internal/testkit"
@@ -199,5 +200,42 @@ func TestPushOnlyTheExpectedSave(t *testing.T) {
 	}
 	if refs := testkit.Git(t, remote, "for-each-ref"); refs != "" {
 		t.Errorf("the remote received:\n%s", refs)
+	}
+}
+
+// Two saves wait. The time of the first says for how long.
+func TestPendingSince(t *testing.T) {
+	remote := testkit.NewRemote(t)
+	s := newStore(t, remote)
+	since := func() time.Time {
+		t.Helper()
+		when, err := s.PendingSince()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return when
+	}
+	if got := since(); !got.IsZero() {
+		t.Errorf("without any save: %v", got)
+	}
+	at := func(hour int, content string) time.Time {
+		t.Helper()
+		when := time.Date(2026, 5, 1, hour, 0, 0, 0, time.UTC)
+		t.Setenv("GIT_COMMITTER_DATE", when.Format(time.RFC3339))
+		save(t, s, key, map[string]string{"a": content})
+		return when
+	}
+	first := at(7, "0")
+	if got := since(); !got.Equal(first) {
+		t.Errorf("before the first push: %v, want %v", got, first)
+	}
+	push(t, s, history.Pushed)
+	if got := since(); !got.IsZero() {
+		t.Errorf("all is pushed, but: %v", got)
+	}
+	want := at(8, "1")
+	at(10, "2")
+	if got := since(); !got.Equal(want) {
+		t.Errorf("waiting since %v, want %v", got, want)
 	}
 }

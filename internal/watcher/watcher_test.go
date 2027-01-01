@@ -587,3 +587,44 @@ func TestNewNeedsItsFunctions(t *testing.T) {
 		t.Error("New accepted an empty Config")
 	}
 }
+
+// The list of projects is read again when the file that says so changes, not only at
+// the next sweep.
+func TestChangedListIsReadAgain(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	changed := filepath.Join(home, "changed")
+	note := func() {
+		t.Helper()
+		tmp := filepath.Join(home, "tmp")
+		if err := errors.Join(os.WriteFile(tmp, []byte(time.Now().String()), 0o600), os.Rename(tmp, changed)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := watchAfter(t, func(f *watched) { f.w.cfg.Changed = changed }, quick, never, never, "notes/")
+	f.wait(app, 1)
+	f.mkdir("more")
+	f.mu.Lock()
+	f.targets = append(f.targets, target("other", f.root, "more/"))
+	f.mu.Unlock()
+	note()
+	f.wait("other", 1)
+	n := f.count("other")
+	f.write("more/x")
+	f.wait("other", n+1)
+	f.mu.Lock()
+	f.targets[0] = target(app, f.root, "notes/", "AGENTS.md")
+	f.mu.Unlock()
+	if f.count(app) != 1 {
+		t.Errorf("a project that did not change was saved %d times", f.count(app))
+	}
+	note()
+	f.wait(app, 2)
+	f.write("AGENTS.md")
+	f.wait(app, 3)
+	// Other files of aimd in that folder say nothing.
+	if err := os.WriteFile(filepath.Join(home, "record.json"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.calm(app)
+}

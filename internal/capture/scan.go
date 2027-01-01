@@ -64,7 +64,9 @@ type Input struct {
 	Last    history.Tree // the last save
 	Answers map[string]home.Answer
 	Ask     Asker // may be nil
-	Write   func([]byte) (history.BlobID, error)
+	// Unrestored means that even a single missing file is only recorded after an answer.
+	Unrestored bool
+	Write      func([]byte) (history.BlobID, error)
 	// Step runs after each tracked path was listed. Tests stop or interfere there.
 	Step func(name string) error
 }

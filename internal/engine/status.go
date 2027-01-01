@@ -302,6 +302,7 @@ func (s *session) forget(p Project, fromStore bool) (Report, error) {
 	if err := s.record.Save(e.Home); err != nil {
 		return r, fmt.Errorf("forgetting the project: %w", err)
 	}
+	e.tellWatcher()
 	return r, nil
 }
 

@@ -150,9 +150,7 @@ func WatchRunning(storeDir string) (bool, error) {
 // A zero timeout tries once and returns a BusyError immediately if the lock is
 // held. On success the returned Handle must be released.
 func acquireAt(lockPath string, mode Mode, timeout time.Duration) (*Handle, error) {
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		return nil, fmt.Errorf("creating store lock directory: %w", err)
-	}
+	// Not creating the folder: a store that was moved away must be able to come back.
 	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("opening store lock: %w", err)

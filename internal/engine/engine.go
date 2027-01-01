@@ -119,6 +119,10 @@ func (e *Engine) enter() (*session, error) {
 	if err != nil {
 		return nil, fmt.Errorf("waiting for the store: %w", err)
 	}
+	if err := e.Store.ClearLeftovers(); err != nil {
+		_ = held.Release()
+		return nil, fmt.Errorf("the private store: %w", err)
+	}
 	s, err := e.load()
 	if err != nil {
 		_ = held.Release()

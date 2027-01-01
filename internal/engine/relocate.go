@@ -56,10 +56,11 @@ func (e *Engine) Relocate(key, newRoot string) (Report, error) {
 	}
 	// Answers about secrets are about the files of one folder, not about its copies.
 	answers := s.record.Answers[key]
-	if _, ino := s.dir.ID(); s.record.Projects[key].Ino != ino {
-		answers = nil
+	place := s.record.Projects[key]
+	if _, ino := s.dir.ID(); place.Ino != ino {
+		answers, place.Unrestored = nil, true
 	}
-	return r, s.remember(answers)
+	return r, s.rememberPlace(place.Unrestored, answers)
 }
 
 // at describes the folder root, whatever is recorded about it.
