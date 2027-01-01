@@ -11,6 +11,7 @@ import (
 	"github.com/CyberSecAuto-Labs/aimd/internal/engine"
 	"github.com/CyberSecAuto-Labs/aimd/internal/home"
 	"github.com/CyberSecAuto-Labs/aimd/internal/redact"
+	"github.com/CyberSecAuto-Labs/aimd/internal/service"
 )
 
 func (a *app) removeCmd() *cobra.Command {
@@ -86,7 +87,7 @@ func (a *app) resetCmd() *cobra.Command {
 		Long: `Take aimd's lines out of .git/info/exclude and .ignore in every project on this
 machine, and forget those projects. Run it before uninstalling aimd. All files stay
 where they are, and Git can see them afterwards. Your private repository is not
-changed.
+changed. If 'aimd service' runs, it is stopped first.
 
 With --remote, also replace the main branch of your private repository with an empty
 one. This cannot be undone, so you have to type its address; --yes is not enough. Other
@@ -105,7 +106,11 @@ branches there, and the stores of your other machines, keep what they have.`,
 }
 
 func (a *app) reset(e *engine.Engine, remote bool) error {
-	plan, err := e.PlanReset(remote)
+	s, on, err := a.serviceOn()
+	if err != nil {
+		return err
+	}
+	plan, err := e.PlanReset(remote, on)
 	if err != nil {
 		return err //nolint:wrapcheck // says what to do
 	}
@@ -121,10 +126,18 @@ func (a *app) reset(e *engine.Engine, remote bool) error {
 		if remote {
 			a.ok("Would empty your private repository, with its history")
 		}
+		if on {
+			a.ok("Would stop the background service")
+		}
 		return a.dry()
 	}
-	if yes, err := a.confirmReset(plan); err != nil || !yes {
+	if yes, err := a.confirmReset(plan, on); err != nil || !yes {
 		return err
+	}
+	if on {
+		if plan, err = a.stopFor(e, s, plan); err != nil {
+			return err
+		}
 	}
 	r, err := e.Reset(plan)
 	a.forgotten(r, len(plan.Projects))
@@ -140,9 +153,50 @@ func (a *app) reset(e *engine.Engine, remote bool) error {
 	return nil
 }
 
-func (a *app) confirmReset(plan engine.ResetPlan) (bool, error) {
+// serviceOn returns the background service, and whether there is one to stop.
+func (a *app) serviceOn() (*service.Service, bool, error) {
+	s, err := service.For(a.home)
+	if errors.Is(err, service.ErrUnsupported) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err //nolint:wrapcheck // says what happened
+	}
+	st, err := s.State()
+	return s, st.Installed || st.Running, err //nolint:wrapcheck // says what happened
+}
+
+// stopFor stops the service for a reset. Its last save may have changed what the user
+// was asked about. That makes no difference as long as nothing is emptied.
+func (a *app) stopFor(e *engine.Engine, s *service.Service, plan engine.ResetPlan) (engine.ResetPlan, error) {
+	if _, ours, err := s.Ours(); err != nil || !ours {
+		return plan, errors.Join(fmt.Errorf("%s was not written by aimd; run `aimd service stop` first", s.Path()), err)
+	}
+	if err := a.turnOff(s); err != nil {
+		return plan, err
+	}
+	a.ok("The background service is off. `aimd service start` turns it on again")
+	if plan.Remote {
+		return plan, nil
+	}
+	now, err := e.PlanReset(false, false)
+	if err != nil {
+		return plan, err //nolint:wrapcheck // says what to do
+	}
+	same := slices.EqualFunc(plan.Projects, now.Projects, func(a, b engine.Known) bool { return a.Key == b.Key && a.Root == b.Root })
+	if !same {
+		return plan, nil // Reset will say so
+	}
+	return now, nil
+}
+
+func (a *app) confirmReset(plan engine.ResetPlan, on bool) (bool, error) {
 	if !plan.Remote {
-		return a.mustConfirm(fmt.Sprintf("Forget %s on this machine? The files stay, and Git can see them afterwards", count(len(plan.Projects), "project")))
+		question := fmt.Sprintf("Forget %s on this machine", count(len(plan.Projects), "project"))
+		if on {
+			question += ", and stop the background service"
+		}
+		return a.mustConfirm(question + "? The files stay, and Git can see them afterwards")
 	}
 	c, err := home.LoadConfig(a.home)
 	if err != nil {
@@ -150,6 +204,9 @@ func (a *app) confirmReset(plan engine.ResetPlan) (bool, error) {
 	}
 	address := redact.URL(c.Remote)
 	a.warn("This deletes everything aimd saved in %s, for every machine and project, with all saved versions", address)
+	if on {
+		a.warn("It also stops the background service")
+	}
 	a.prompt("Type that address to go on: ")
 	if line, ok := a.typed(); !ok || line != address {
 		return false, errors.New("that is not the address; nothing was changed")

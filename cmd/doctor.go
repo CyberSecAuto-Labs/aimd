@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"errors"
+	"os"
 
 	"github.com/spf13/cobra"
 
@@ -20,7 +21,8 @@ func (a *app) doctorCmd() *cobra.Command {
 		Short:   "Check that everything works",
 		Long: `Check your private store and repository, and the tracked files of this project: that
 Git cannot see them, that search can find them, that nothing waits after a restore, and
-that no links of an old aimd are left. This changes nothing.
+that no links of an old aimd are left. Also whether 'aimd service' works, if it is on.
+This changes nothing.
 
 It ends with an error if something is marked ✗, so scripts can use it.`,
 		Args: cobra.NoArgs,
@@ -60,7 +62,7 @@ func (a *app) doctor(e *engine.Engine, all bool) error {
 		}
 		known = []engine.Known{{Project: p}}
 	}
-	good := true
+	good := a.examineService()
 	for _, k := range known {
 		if k.Root == "" {
 			continue
@@ -75,6 +77,37 @@ func (a *app) doctor(e *engine.Engine, all bool) error {
 	}
 	a.ok("no problem found")
 	return nil
+}
+
+// examineService checks the background service, if there is one.
+func (a *app) examineService() bool {
+	s, on, err := a.serviceOn()
+	if err != nil {
+		a.warn("the background service: %s", oneLine(err.Error()))
+		return true
+	}
+	if !on {
+		return true
+	}
+	st, err1 := s.State()
+	now, err2 := home.LoadRunning(a.home)
+	if err := errors.Join(err1, err2); err != nil {
+		a.bad("the background service: %s", oneLine(err.Error()))
+		return false
+	}
+	_, gone := os.Stat(st.Program)
+	switch {
+	case st.Installed && gone != nil:
+		a.bad("the background service runs %s, which is not there any more. Run `aimd service start`", st.Program)
+	case !st.Running || st.PID != now.PID:
+		a.bad("the background service does not run as it should. Its log says why: %s", logOf(s))
+	case !st.Installed:
+		a.bad("the background service won't start at the next login. Run `aimd service start`")
+	default:
+		a.ok("the background service runs")
+		return true
+	}
+	return false
 }
 
 // examine checks one project and reports whether nothing is broken.

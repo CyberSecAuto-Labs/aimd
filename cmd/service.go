@@ -193,14 +193,18 @@ func (a *app) serviceStop() error {
 	if yes, err := a.mayReplace(s); err != nil || !yes {
 		return err
 	}
-	if err := s.Stop(); err != nil {
-		return fmt.Errorf("stopping the service: %w", err)
-	}
-	if err := home.ForgetRunning(a.home); err != nil {
-		return err //nolint:wrapcheck // says what happened
+	if err := a.turnOff(s); err != nil {
+		return err
 	}
 	a.ok("The service is off. Until `aimd service start`, only `aimd save` and `aimd watch` save your files")
 	return nil
+}
+
+func (a *app) turnOff(s *service.Service) error {
+	if err := s.Stop(); err != nil {
+		return fmt.Errorf("stopping the service: %w", err)
+	}
+	return home.ForgetRunning(a.home) //nolint:wrapcheck // says what happened
 }
 
 func (a *app) serviceStatus() error {

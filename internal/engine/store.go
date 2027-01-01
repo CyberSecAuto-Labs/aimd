@@ -83,22 +83,23 @@ type ResetPlan struct {
 }
 
 // PlanReset prepares a reset. With remote, it asks the private repository for its
-// present state, except in a dry run.
-func (e *Engine) PlanReset(remote bool) (ResetPlan, error) {
+// present state, except in a dry run. No watcher may run, unless the caller says that it
+// will stop the one there is before Reset.
+func (e *Engine) PlanReset(remote, watched bool) (ResetPlan, error) {
 	s, err := e.enter()
 	if err != nil {
 		return ResetPlan{}, err
 	}
 	defer s.end()
-	return s.planReset(remote)
+	return s.planReset(remote, watched)
 }
 
-func (s *session) planReset(remote bool) (plan ResetPlan, err error) {
+func (s *session) planReset(remote, watched bool) (plan ResetPlan, err error) {
 	plan.Remote = remote
 	if !s.e.DryRun {
 		if running, err := lock.WatchRunning(s.e.Store.Dir()); err != nil {
 			return plan, fmt.Errorf("looking for `aimd watch`: %w", err)
-		} else if running {
+		} else if running && !watched {
 			return plan, errors.New("`aimd watch` is running; stop it first")
 		}
 		if remote {
@@ -142,7 +143,7 @@ func (e *Engine) Reset(plan ResetPlan) (ResetReport, error) {
 	if e.DryRun {
 		return r, nil
 	}
-	now, err := s.planReset(plan.Remote)
+	now, err := s.planReset(plan.Remote, false)
 	if err != nil {
 		return r, err
 	}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/CyberSecAuto-Labs/aimd/internal/home"
 	"github.com/CyberSecAuto-Labs/aimd/internal/service"
+	"github.com/CyberSecAuto-Labs/aimd/internal/testkit"
 )
 
 // The stand-ins behave like launchctl and systemctl, with a program that says at once
@@ -240,4 +241,117 @@ func TestTerminalIsNotReplaced(t *testing.T) {
 	install(t, link, "2", "echo aimd 2")
 	time.Sleep(400 * time.Millisecond)
 	s.rounds(1)
+}
+
+func TestResetStopsTheService(t *testing.T) {
+	u, _, s := withManager(t)
+	u.ok("service", "start")
+	wantText(t, u.ok("reset", "--dry-run"), "Would stop the background service")
+	out, err := u.answer("n\n", "reset")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantText(t, out, "Forget 1 project on this machine, and stop the background service?", "Nothing was changed")
+	if strings.Count(out, "?") != 2 { // the mark in front, and the question
+		t.Errorf("more than one question:\n%s", out)
+	}
+	u.started(t, s, true)
+	gitAdds(t, u, "src/main.go")
+
+	out, err = u.answer("y\n", "reset")
+	if err != nil {
+		t.Fatalf("reset: %v\n%s", err, out)
+	}
+	wantText(t, out, "✓ The background service is off", "✓ Forgot 1 project")
+	u.started(t, s, false)
+	gitAdds(t, u, "AGENTS.md", "notes/a", "notes/b", "src/main.go")
+}
+
+// saveOnStop makes the service save something when it is told to stop, as the real one
+// does.
+func saveOnStop(t *testing.T, u *user, dir string) {
+	t.Helper()
+	line := "bootout*|\"--user disable\"*) rm -f on;;"
+	git := "git -C '" + u.StoreDir() + "' commit -q --allow-empty -m 'save\n\nAimd-Verb: save\nAimd-Machine: laptop'"
+	for _, name := range []string{"launchctl", "systemctl"} {
+		p := filepath.Join(dir, name)
+		b, err := os.ReadFile(p)
+		if err != nil || !strings.Contains(string(b), line) {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(strings.Replace(string(b), line, "bootout*|\"--user disable\"*) rm -f on; "+git+";;", 1)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestResetAfterTheLastSaveOfTheService(t *testing.T) {
+	u, dir, s := withManager(t)
+	saveOnStop(t, u, dir)
+	u.ok("service", "start")
+	// Nothing is emptied that the user was not told about.
+	out, err := u.answer(u.Remote+"\n", "reset", "--remote")
+	mustNotWork(t, out, err)
+	wantText(t, out, "It also stops the background service", "✓ The background service is off")
+	if len(testkit.BranchFiles(t, u.Remote, u.Git.Key)) == 0 {
+		t.Error("the private repository was emptied")
+	}
+	u.started(t, s, false)
+
+	u.ok("service", "start")
+	wantText(t, u.ok("reset", "--yes"), "✓ The background service is off", "✓ Forgot 1 project")
+}
+
+func TestResetWithATerminalAsWell(t *testing.T) {
+	u, _, s := withManager(t)
+	u.ok("service", "start")
+	testkit.HoldWatch(t, u.StoreDir())
+	out, err := u.run("reset", "--yes")
+	if err == nil || !strings.Contains(err.Error(), "`aimd watch` is running") {
+		t.Errorf("reset = %v", err)
+	}
+	wantText(t, out, "The background service is off. `aimd service start` turns it on again")
+	u.started(t, s, false)
+	gitAdds(t, u, "src/main.go")
+}
+
+func TestDoctorAndTheService(t *testing.T) {
+	u, dir, s := withManager(t)
+	if out := u.ok("doctor"); strings.Contains(out, "service") {
+		t.Errorf("it speaks of a service that is off:\n%s", out)
+	}
+	u.ok("service", "start")
+	wantText(t, u.ok("doctor"), "✓ the background service runs")
+
+	bad := func(part string) {
+		t.Helper()
+		out, err := u.run("doctor")
+		if err == nil {
+			t.Error("doctor found nothing")
+		}
+		wantText(t, out, "✗ the background service", part)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "broken"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bad("does not run as it should")
+	if err := os.Remove(filepath.Join(dir, "broken")); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(s.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := s.State()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.Path(), []byte(strings.ReplaceAll(string(b), st.Program, "/gone/aimd")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bad("/gone/aimd, which is not there any more")
+	if err := os.Remove(s.Path()); err != nil {
+		t.Fatal(err)
+	}
+	bad("won't start at the next login")
 }
