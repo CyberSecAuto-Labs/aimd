@@ -26,6 +26,9 @@ type Report struct {
 	PushProblem string
 	Visible     []string // tracked, but git shows it because of a rule in the project
 	InGit       []string // already in the project's git, so it cannot be hidden
+	// Followed lists tracked paths that are now tracked under their new name, and Moves
+	// those that need an answer first. Only Save sets them.
+	Followed, Moves []Move
 	// Exposed lists folders that became Git repositories of their own, which show files
 	// that were saved from there.
 	Exposed []string
@@ -52,7 +55,13 @@ func (e *Engine) Save(p Project, verb string) (Report, error) {
 	if !s.inStore {
 		return Report{Project: s.p}, fmt.Errorf("%s: %w; use `aimd track` first", s.p.Root, ErrNotTracked)
 	}
-	return s.save(s.info, verb, true)
+	info, followed, left, err := s.follow()
+	if err != nil {
+		return Report{Project: s.p}, err
+	}
+	r, err := s.save(info, verb, true)
+	r.Followed, r.Moves = followed, left
+	return r, err
 }
 
 // save makes info the description of the project and saves its files. The commit is
@@ -83,7 +92,7 @@ func (s *session) save(info history.Info, verb string, partial bool) (Report, er
 	}
 
 	r.Result, err = capture.Scan(capture.Input{
-		Dir: s.dir, Info: info, Last: s.last, Answers: s.record.Answers[s.p.Key],
+		Dir: s.dir, Info: info, Last: s.last, Answers: s.knownAnswers(), Moved: s.moved,
 		Ask: s.e.Ask, Write: s.e.Store.WriteBlob, Step: s.e.Step,
 		Unrestored: s.record.Projects[s.p.Key].Unrestored,
 	})
@@ -248,6 +257,14 @@ func (s *session) hide(r *Report, tracked []history.Tracked, partial bool, shown
 		return fmt.Errorf("hiding files from git: %w", err)
 	}
 	return nil
+}
+
+// knownAnswers returns what was answered about likely secrets.
+func (s *session) knownAnswers() map[string]home.Answer {
+	if s.answers != nil {
+		return s.answers
+	}
+	return s.record.Answers[s.p.Key]
 }
 
 func trackedPaths(tracked []history.Tracked) []string {

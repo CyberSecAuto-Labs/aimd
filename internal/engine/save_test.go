@@ -25,6 +25,7 @@ type yes struct{}
 
 func (yes) Secret(string) (save, answered bool)        { return true, true }
 func (yes) Deletions([]string) (record, answered bool) { return true, true }
+func (yes) Moved(engine.Move) (follow, answered bool)  { return true, true }
 
 // tracked returns a world in which both projects have saved files.
 func tracked(t *testing.T) *testkit.World {
@@ -304,6 +305,7 @@ func (l *leaves) Secret(p string) (save, answered bool) {
 	return true, false
 }
 func (*leaves) Deletions([]string) (record, answered bool) { return true, false }
+func (*leaves) Moved(engine.Move) (follow, answered bool)  { return true, false }
 
 func TestInterruptedQuestion(t *testing.T) {
 	t.Parallel()

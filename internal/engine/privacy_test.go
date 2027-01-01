@@ -189,3 +189,4 @@ type no struct{}
 
 func (no) Secret(string) (save, answered bool)        { return false, true }
 func (no) Deletions([]string) (record, answered bool) { return false, true }
+func (no) Moved(engine.Move) (follow, answered bool)  { return false, true }

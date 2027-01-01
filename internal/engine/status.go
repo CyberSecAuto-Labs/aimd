@@ -22,6 +22,7 @@ type Status struct {
 	Held, Skipped         map[string]capture.Reason
 	InGit, Visible        []string            // see Report
 	Exposed               []string            // see Report
+	Moves                 []Move              // see Report
 	OtherBranches         map[string][]string // see Report.OnBranches
 	// Leftovers are files that a restore replaced and that are not saved anywhere.
 	Leftovers []projfs.Leftover
@@ -76,11 +77,18 @@ func (e *Engine) status(p Project) (st Status, at history.CommitID, err error) {
 	if !s.inStore {
 		return st, at, fmt.Errorf("%s: %w", s.p.Root, ErrNotTracked)
 	}
+	moves, err := s.moves()
+	if err != nil {
+		return st, at, err
+	}
+	for _, m := range moves {
+		s.moved = append(s.moved, m.From.Path)
+	}
 	r, err := s.look(s.info, nil)
 	if err != nil {
 		return st, at, err
 	}
-	st = Status{Tracked: s.info.Tracked, Changed: r.Changed, New: r.New, Deleted: r.Deleted, Held: r.Held, Skipped: r.Skipped}
+	st = Status{Tracked: s.info.Tracked, Changed: r.Changed, New: r.New, Deleted: r.Deleted, Held: r.Held, Skipped: r.Skipped, Moves: moves}
 	st.Exposed = s.exposed(r)
 	if err := s.lookAtGit(&st); err != nil {
 		return st, at, err
