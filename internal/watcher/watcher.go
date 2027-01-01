@@ -201,8 +201,13 @@ func (w *Watcher) renew() {
 		w.todo.only(targets)
 	}
 	w.targets = targets
+	w.rewatch()
+}
+
+// rewatch watches the folders of the known projects, and no others.
+func (w *Watcher) rewatch() {
 	wanted := map[string]bool{}
-	for _, t := range targets {
+	for _, t := range w.targets {
 		for _, tracked := range t.Tracked {
 			dir := filepath.Join(t.Root, filepath.FromSlash(tracked.Path))
 			if !tracked.Dir {
@@ -283,6 +288,11 @@ func (w *Watcher) event(e fsnotify.Event) {
 	if e.Has(fsnotify.Rename | fsnotify.Remove) {
 		if _, ok := w.folders[e.Name]; ok {
 			w.forget(e.Name)
+			// The news may be old, and another folder there and watched by now. Its
+			// watch has just been dropped, or is of no use any more.
+			if _, err := os.Lstat(e.Name); err == nil {
+				w.rewatch()
+			}
 		}
 	}
 	for _, t := range w.targets {

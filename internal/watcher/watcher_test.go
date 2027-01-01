@@ -220,11 +220,13 @@ func TestSaveByRename(t *testing.T) {
 
 func TestNewSubfolderIsWatched(t *testing.T) {
 	t.Parallel()
-	f := watch(t, quick, never, never, "notes/")
+	// Long enough for two folders and a file to count as one change on a busy machine.
+	f := watch(t, 250*time.Millisecond, never, never, "notes/")
 	f.wait(app, 1)
 	f.write("notes/new/deep/a")
 	f.wait(app, 2)
 	f.calm(app)
+	f.calm(app) // the time without changes is longer here
 	n := f.count(app)
 	f.write("notes/new/deep/a")
 	f.wait(app, n+1)
@@ -243,6 +245,27 @@ func TestRecreatedFolderIsWatched(t *testing.T) {
 	n := f.count(app)
 	f.write("notes/a")
 	f.wait(app, n+1)
+}
+
+// The news that a folder was moved away can come after a sweep has found the one that
+// took its place.
+func TestLateNewsAboutAFolder(t *testing.T) {
+	t.Parallel()
+	for _, tracked := range []string{"notes/", "sub/AGENTS.md"} {
+		f := watch(t, quick, never, never, tracked, "other/")
+		dir := filepath.Dir(tracked)
+		if tracked == "notes/" {
+			dir = "notes"
+		}
+		f.wait(app, 1)
+		f.w.fs.Events <- fsnotify.Event{Name: f.path(dir), Op: fsnotify.Rename}
+		f.write("other/x") // once this is saved, the news has been dealt with
+		f.wait(app, 2)
+		f.calm(app)
+		n := f.count(app)
+		f.write(filepath.Join(dir, "AGENTS.md"))
+		f.wait(app, n+1)
+	}
 }
 
 // sweep does one sweep and waits until all it leads to is over.
