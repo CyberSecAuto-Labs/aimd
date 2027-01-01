@@ -1,0 +1,26 @@
+A save is built in the store's ordinary index, with whatever is staged there.
+
+Caught by: internal/history TestCommitHoldsOnlyItsProject
+
+diff --git a/internal/history/commit.go b/internal/history/commit.go
+index 67a83ff..443c172 100644
+--- a/internal/history/commit.go
++++ b/internal/history/commit.go
+@@ -128,15 +128,13 @@ func (s *Store) buildTree(parent CommitID, before, want map[string]entry) (strin
+ 		return "", fmt.Errorf("creating a private index: %w", err)
+ 	}
+ 	defer func() { _ = os.RemoveAll(tmp) }()
+-	index := filepath.Join(tmp, "index")
++	index := filepath.Join(s.dir, ".git", "index")
+ 
+ 	start := []string{"read-tree", "--empty"}
+ 	if parent != "" {
+ 		start = []string{"read-tree", string(parent)}
+ 	}
+-	if _, err := (command{dir: s.dir, args: start, index: index}).run(); err != nil {
+-		return "", err
+-	}
++	_ = start
+ 	// Removals first: a file may have become a folder.
+ 	var changes strings.Builder
+ 	for _, p := range sortedKeys(before) {

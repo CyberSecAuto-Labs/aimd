@@ -1,0 +1,17 @@
+The tracked folders are listed once, so a file moved meanwhile looks deleted.
+
+Caught by: internal/capture TestMoveDuringScanIsNotADeletion
+
+diff --git a/internal/capture/scan.go b/internal/capture/scan.go
+index ebc0c77..6ea29d3 100644
+--- a/internal/capture/scan.go
++++ b/internal/capture/scan.go
+@@ -102,7 +102,7 @@ func Scan(in Input) (Result, error) {
+ 		}
+ 		// Look again: a file moved from a folder not yet listed to one already
+ 		// listed was in neither, and would look deleted.
+-		after, err := s.list()
++		after, err := before, error(nil)
+ 		if err != nil {
+ 			return Result{}, err
+ 		}

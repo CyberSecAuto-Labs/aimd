@@ -1,0 +1,17 @@
+What a restore replaced is deleted right away, while an editor may still write to it.
+
+Caught by: internal/engine TestTidyKeepsForADay
+
+diff --git a/internal/projfs/swap.go b/internal/projfs/swap.go
+index 5383f8e..15986ae 100644
+--- a/internal/projfs/swap.go
++++ b/internal/projfs/swap.go
+@@ -23,7 +23,7 @@ import (
+ 
+ // keepFor is how long a displaced file stays. An editor that still has the old
+ // file open can write into it after the swap.
+-const keepFor = 24 * time.Hour
++const keepFor = 0 * time.Hour
+ 
+ // Note says what a prepared or displaced file belongs to.
+ type Note struct {

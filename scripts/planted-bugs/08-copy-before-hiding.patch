@@ -1,0 +1,35 @@
+A restore puts files into the project first and hides them afterwards.
+
+Caught by: internal/engine TestRestoreHiddenBeforeCreated
+
+diff --git a/internal/engine/restore.go b/internal/engine/restore.go
+index 68a1bc1..d940ca4 100644
+--- a/internal/engine/restore.go
++++ b/internal/engine/restore.go
+@@ -97,16 +97,12 @@ func (w *restoring) run(req RestoreRequest) error {
+ 	}); err != nil {
+ 		return err
+ 	}
+-	if err := w.hideTargets(); err != nil {
+-		return err
+-	}
+ 	if err := w.backUp(); err != nil {
+ 		return err
+ 	}
+ 	if err := w.unchanged(); err != nil {
+ 		return fmt.Errorf("the project changed meanwhile: %w", err)
+ 	}
+-	w.dir.Guard = w.hidden
+ 	for _, p := range slices.Sorted(maps.Keys(w.replace)) {
+ 		if err := w.replaceOne(p); err != nil {
+ 			return err
+@@ -117,6 +113,9 @@ func (w *restoring) run(req RestoreRequest) error {
+ 			return err
+ 		}
+ 	}
++	if err := w.hideTargets(); err != nil {
++		return err
++	}
+ 	slices.Sort(w.r.Restored)
+ 	if err := w.changeAnswers(func(known map[string]home.Answer) {
+ 		for p, a := range w.answers {

@@ -125,3 +125,22 @@ func TestChangedKeyBlockAsksAgain(t *testing.T) {
 	wantAsked(t, ask, "secret k.md", "secret .env")
 	p.want(p.last, "k.md="+block("", "two"), ".env="+block("", "three"))
 }
+
+// What was checked for secrets is what gets stored, not what the file holds later.
+func TestCheckedContentIsWhatIsSaved(t *testing.T) {
+	p := newProject(t, "notes/")
+	p.write("notes/a=harmless")
+	reads := 0
+	p.onRead = func() {
+		if reads++; reads == 2 {
+			p.write("notes/a=" + block("", "x"))
+		}
+	}
+	p.want(p.save(nil).Files, "notes/a=harmless")
+	if len(p.written) != 1 {
+		t.Errorf("stored %q", p.written)
+	}
+	p.onRead = nil
+	p.write("notes/a=" + block("", "x"))
+	wantReasons(t, "Held", p.save(nil).Held, reasons{"notes/a": capture.LikelySecret})
+}

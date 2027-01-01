@@ -1,0 +1,7 @@
+# The only file of a tracked folder is gone. The folder may be a drive that is not
+# mounted, so this is no deletion until somebody says so.
+delete plain todo/x 0
+save plain - 0
+missing plain - 0
+delete plain todo/x 0
+save-yes plain - 0
