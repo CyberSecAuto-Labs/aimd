@@ -73,17 +73,21 @@ homebrew_casks:
           end
     # `brew uninstall` removes only the binary. `~/.aimd` holds the user's store, with
     # versions that may not be pushed yet, so it is intentionally left alone on a plain
-    # uninstall (and on the uninstall half of `brew upgrade`). The store is cleaned up only via the opt-in `zap` stanza below: `brew uninstall --zap aimd`. We
-    # use `trash:` (recoverable) over `delete:` because it is user data.
+    # uninstall (and on the uninstall half of `brew upgrade`). The store is cleaned up only
+    # via the opt-in `zap` stanza below: `brew uninstall --zap aimd`. We use `trash:`
+    # (recoverable) over `delete:` because it is user data.
     zap:
       trash:
         - "~/.aimd"
     caveats: |
       `brew uninstall --zap aimd` moves aimd's folder (~/.aimd), with the local copy of
-      your private store, to the Trash. Homebrew cannot reach into project folders, so
-      run `aimd reset` before uninstalling: it takes aimd's lines out of
-      .git/info/exclude and .ignore in every project on this machine. Your files stay
-      where they are.
+      your private store, to the Trash. Saves that were not pushed are only there.
+      Homebrew cannot reach into project folders. So before uninstalling:
+
+        1. Stop `aimd watch`, and run `aimd relocate` in projects you have moved.
+        2. Run `aimd save --all`, and check with `aimd status --all` that all is pushed.
+        3. Run `aimd reset`. It takes aimd's lines out of .git/info/exclude and .ignore
+           in every project on this machine. Your files stay where they are.
 
       After `aimd reset` those private files are no longer hidden from Git. Check
       `git status` before running `git add .` in your projects.

@@ -2,9 +2,9 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   macOS background service template for aimd watch. launchd does not expand ~ or
-  $HOME, so the install command fills in your home folder:
+  $HOME, and does not search for aimd, so the install command fills in both:
 
-    sed "s|__HOME__|$HOME|g" docs/launchd.plist > ~/Library/LaunchAgents/com.aimd.plist
+    sed -e "s|__HOME__|$HOME|g" -e "s|__AIMD__|$(command -v aimd)|g" docs/launchd.plist > ~/Library/LaunchAgents/com.aimd.plist
     launchctl load ~/Library/LaunchAgents/com.aimd.plist
 -->
 <plist version="1.0">
@@ -14,7 +14,7 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/local/bin/aimd</string>
+        <string>__AIMD__</string>
         <string>watch</string>
     </array>
 

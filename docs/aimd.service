@@ -1,4 +1,5 @@
 # systemd user service template for aimd watch.
+# If `command -v aimd` does not print /usr/local/bin/aimd, change ExecStart first.
 # Install:
 #   cp docs/aimd.service ~/.config/systemd/user/aimd.service
 #   systemctl --user daemon-reload
