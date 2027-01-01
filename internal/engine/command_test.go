@@ -64,9 +64,17 @@ func TestDryRunWritesNothing(t *testing.T) {
 	check("relocate", err)
 	_, err = e.Forget(p, true)
 	check("forget", err)
-	check("wipe", e.Wipe())
-	_, err = e.KeepMine(nil)
+	plan, err := e.PlanReset(true)
+	check("plan reset", err)
+	if !slices.ContainsFunc(plan.Projects, func(k engine.Known) bool { return k.Key == w.Git.Key }) {
+		t.Errorf("plan reset: %+v", plan)
+	}
+	_, err = e.Reset(plan)
+	check("reset", err)
+	_, err = e.KeepMine(engine.Elsewhere{})
 	check("keep mine", err)
+	_, err = e.Publish()
+	check("publish", err)
 }
 
 func TestKeepMine(t *testing.T) {
@@ -78,18 +86,23 @@ func TestKeepMine(t *testing.T) {
 		t.Fatalf("Push = %v", r.Push)
 	}
 	e := w.Engine()
-	differ, err := e.Store.Differing()
-	if err != nil {
+	told, err := e.Elsewhere()
+	if err != nil || !slices.Equal(told.Keys, []string{w.Git.Key}) {
+		t.Fatalf("Elsewhere = %+v, %v", told, err)
+	}
+	w.Git.Write("notes/b", "b 3")
+	w.Save(w.Git)
+	if _, err := e.KeepMine(told); err == nil {
+		t.Error("KeepMine went on although there was another save")
+	}
+	if told, err = e.Elsewhere(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.KeepMine([]string{"something else"}); err == nil {
-		t.Error("KeepMine went on although the user was told about other projects")
-	}
-	r, err := e.KeepMine(differ)
+	r, err := e.KeepMine(told)
 	if err != nil || r.Push != history.Pushed {
 		t.Fatalf("KeepMine = %+v, %v", r, err)
 	}
-	w.WantSaved(w.Git, files{"AGENTS.md": "agents 1", "notes/a": "a 1", "notes/b": "b 2"})
+	w.WantSaved(w.Git, files{"AGENTS.md": "agents 1", "notes/a": "a 1", "notes/b": "b 3"})
 	if got := testkit.Git(t, w.StoreDir(), "log", "-p", "main"); !strings.Contains(got, "+from the desktop") {
 		t.Errorf("the other version is gone:\n%s", got)
 	}
@@ -98,11 +111,18 @@ func TestKeepMine(t *testing.T) {
 	}
 }
 
-func TestWipe(t *testing.T) {
+func TestReset(t *testing.T) {
 	t.Parallel()
 	w := tracked(t)
-	if err := w.Engine().Wipe(); err != nil {
+	w.Plain.Write("todo/x", "x 1")
+	w.Track(w.Plain, "todo")
+	plan, err := w.Engine().PlanReset(true)
+	if err != nil {
 		t.Fatal(err)
+	}
+	r, err := w.Engine().Reset(plan)
+	if err != nil || !r.Emptied || len(r.Forgotten) != 2 || len(r.Failed) != 0 {
+		t.Fatalf("Reset = %+v, %v", r, err)
 	}
 	if got := strings.TrimSpace(testkit.Git(t, w.Remote, "rev-list", "--count", "main")); got != "1" {
 		t.Errorf("%s saves left on the remote", got)

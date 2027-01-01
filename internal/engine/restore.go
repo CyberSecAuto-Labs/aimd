@@ -84,6 +84,7 @@ func (w *restoring) run(req RestoreRequest) error {
 		return err
 	}
 	if w.e.DryRun {
+		w.dropUnsaved()
 		w.r.Restored = slices.Sorted(slices.Values(slices.Concat(slices.Collect(maps.Keys(w.replace)), w.create)))
 		return nil
 	}
@@ -491,6 +492,20 @@ func (w *restoring) hidden(p string) error {
 	return w.wantHidden(p)
 }
 
+// dropUnsaved finds out what backUp would not save, without writing answers down.
+func (w *restoring) dropUnsaved() {
+	known := maps.Clone(w.record.Answers[w.p.Key])
+	if known == nil {
+		known = map[string]home.Answer{}
+	}
+	for _, p := range slices.Sorted(maps.Keys(w.replace)) {
+		if why, ok := capture.MaySave(p, w.replace[p].Bytes, known, w.e.Ask); !ok {
+			w.r.Unsaved[p] = why
+			delete(w.replace, p)
+		}
+	}
+}
+
 // backUp saves the files that are going to be replaced, and only those: a missing
 // file must not become a recorded deletion here.
 func (w *restoring) backUp() error {
@@ -595,7 +610,7 @@ func (w *restoring) createOne(p string) error {
 // searchable renews the rules for search. Reading the files again tells which ones
 // must stay out of it.
 func (w *restoring) searchable() error {
-	look, err := w.look(w.session.info)
+	look, err := w.look(w.session.info, nil)
 	if err != nil {
 		return err
 	}
@@ -606,9 +621,9 @@ func (w *restoring) searchable() error {
 }
 
 // look compares the project with the last save without saving or asking anything.
-func (s *session) look(info history.Info) (capture.Result, error) {
+func (s *session) look(info history.Info, ask capture.Asker) (capture.Result, error) {
 	r, err := capture.Scan(capture.Input{
-		Dir: s.dir, Info: info, Last: s.last, Answers: s.record.Answers[s.p.Key],
+		Dir: s.dir, Info: info, Last: s.last, Answers: s.record.Answers[s.p.Key], Ask: ask,
 		Write: func(b []byte) (history.BlobID, error) { return s.e.Store.BlobID(b), nil },
 	})
 	if err != nil {

@@ -34,8 +34,8 @@ type Engine struct {
 	Now     func() time.Time
 	// LockWait is how long to wait for another aimd, lock.DefaultTimeout if zero.
 	LockWait time.Duration
-	// DryRun makes commands report what they would do. They write nothing, ask nothing
-	// and take no lock.
+	// DryRun makes commands report what they would do. They write nothing, not
+	// even the answers to questions, and take no lock.
 	DryRun bool
 	// Step runs between any two effects. Tests stop there; otherwise it is nil.
 	Step func(name string) error

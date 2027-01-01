@@ -75,7 +75,7 @@ func (e *Engine) status(p Project) (st Status, at history.CommitID, err error) {
 	if !s.inStore {
 		return st, at, fmt.Errorf("%s: %w", s.p.Root, ErrNotTracked)
 	}
-	r, err := s.look(s.info)
+	r, err := s.look(s.info, nil)
 	if err != nil {
 		return st, at, err
 	}
@@ -242,6 +242,11 @@ func (e *Engine) Forget(p Project, fromStore bool) (Report, error) {
 		return Report{Project: p}, err
 	}
 	defer s.end()
+	return s.forget(p, fromStore)
+}
+
+func (s *session) forget(p Project, fromStore bool) (Report, error) {
+	e := s.e
 	place, here := s.record.Projects[p.Key]
 	info, _, err := e.Store.Load(s.head, p.Key)
 	inStore := err == nil
@@ -357,6 +362,7 @@ func (s *session) unhide(r *Report) error {
 	if err := s.e.step("unhide"); err != nil {
 		return err
 	}
+	r.Shown = s.p.Git
 	if err := hide.Remove(s.dir); err != nil {
 		return fmt.Errorf("taking aimd's lines out: %w", err)
 	}
