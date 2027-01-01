@@ -308,6 +308,7 @@ func TestOverflowSchedulesEveryProject(t *testing.T) {
 	f.wait("other", 2)
 	// Any other problem does not stop it either.
 	f.w.fs.Errors <- errors.New("something else")
+	f.wait(app, 3)
 	f.wait("other", 3)
 	f.calm(app)
 	n := f.count(app)
