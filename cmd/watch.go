@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/signal"
 	"slices"
@@ -30,6 +31,7 @@ const logLimit = 1 << 20
 
 func (a *app) watchCmd() *cobra.Command {
 	var as asService
+	var check bool
 	c := &cobra.Command{
 		Use:     "watch",
 		GroupID: "saving",
@@ -42,6 +44,9 @@ It never asks. What needs an answer is left out, and 'aimd status' lists it. Sto
 with Ctrl-C, which saves what is still waiting.`,
 		Args: cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
+			if check {
+				return a.checkWatch()
+			}
 			return a.watch(c.Context(), as)
 		},
 	}
@@ -49,8 +54,10 @@ with Ctrl-C, which saves what is still waiting.`,
 	_ = c.Flags().MarkDeprecated("all", "aimd watch always watches every project")
 	c.Flags().BoolVar(&as.on, "service", false, "")
 	c.Flags().StringVar(&as.log, "log", "", "")
+	c.Flags().BoolVar(&check, "check", false, "")
 	_ = c.Flags().MarkHidden("service")
 	_ = c.Flags().MarkHidden("log")
+	_ = c.Flags().MarkHidden("check")
 	return c
 }
 
@@ -58,6 +65,19 @@ with Ctrl-C, which saves what is still waiting.`,
 type asService struct {
 	on  bool
 	log string // the file that the output goes to, to keep it small
+}
+
+// checkWatch is what the running service asks a new version of aimd before it makes way.
+func (a *app) checkWatch() error {
+	e, err := a.quietEngine()
+	if err != nil {
+		return err
+	}
+	if _, err := e.Projects(); err != nil {
+		return err //nolint:wrapcheck // says what to do
+	}
+	a.plain("aimd can watch")
+	return nil
 }
 
 func (a *app) watch(ctx context.Context, as asService) error {
@@ -74,8 +94,9 @@ func (a *app) watch(ctx context.Context, as asService) error {
 	}
 	defer func() { _ = presence.Release() }()
 
-	l := &watchLog{a: a, file: as.log, last: map[string]string{}, names: map[string]string{}}
+	l := &watchLog{a: a, file: as.log, last: map[string]string{}, names: map[string]string{}, unread: map[string]bool{}}
 	if as.on {
+		l.service = &home.Running{PID: os.Getpid(), Version: buildInfo.version}
 		l.alerts = newAlerts(a, func(err error) { l.note("", "", "notify", "no notification could be shown: "+oneLine(err.Error())) })
 		l.out = a.outFile()
 		go l.alerts.deliver(ctx)
@@ -93,24 +114,20 @@ func (a *app) watch(ctx context.Context, as asService) error {
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if as.on {
-		now := home.Running{PID: os.Getpid(), Version: buildInfo.version}
-		if err := now.Save(a.home); err != nil {
-			return fmt.Errorf("starting to watch: %w", err)
-		}
 		go a.untilReplaced(ctx, l, stop)
 	}
 	l.print(fmt.Sprintf("watching; a project is saved after %v without changes", quiet))
-	err = w.Run(ctx)
+	err = errors.Join(w.Run(ctx), l.unreadable())
 	l.print("stopped")
 	if err != nil {
-		if as.on { // `aimd service stop` tells the user
-			now := home.Running{PID: os.Getpid(), Version: buildInfo.version, Unsaved: oneLine(err.Error())}
-			err = errors.Join(err, now.Save(a.home))
-		}
-		return fmt.Errorf("some changes are not saved: %w", err)
+		return fmt.Errorf("some changes are not saved: %w", errors.Join(err, l.ended(err)))
 	}
 	return nil
 }
+
+// unsent stands for what earlier commands left to push, when there is no project whose
+// saves would do that.
+const unsent = "earlier saves"
 
 // quietEngine returns an engine that never asks. Each use gets its own, because
 // saving and listing run side by side.
@@ -122,16 +139,27 @@ func (a *app) quietEngine() (*engine.Engine, error) {
 	return e, err
 }
 
-func (a *app) targets(l *watchLog) ([]watcher.Target, error) {
+// errLost means that aimd does not know any more where the projects are.
+var errLost = errors.New("the list of projects on this machine (record.json) is gone. Run `aimd relocate` in each project")
+
+func (a *app) projects() (*engine.Engine, []engine.Known, error) {
 	e, err := a.quietEngine()
 	if err != nil {
-		l.alerts.failing("", "", err)
-		return nil, err
+		return nil, nil, err
 	}
 	known, err := e.Projects()
+	if err == nil && len(known) > 0 && !home.HasRecord(a.home) {
+		err = errLost
+	}
+	return e, known, err //nolint:wrapcheck // says what to do
+}
+
+func (a *app) targets(l *watchLog) ([]watcher.Target, error) {
+	e, known, err := a.projects()
 	l.alerts.failing("", "", err)
+	l.listed(err)
 	if err != nil {
-		return nil, err //nolint:wrapcheck // says what to do
+		return nil, err
 	}
 	var targets []watcher.Target
 	for _, k := range known {
@@ -150,11 +178,22 @@ func (a *app) targets(l *watchLog) ([]watcher.Target, error) {
 		}
 		l.note(k.Key, k.Name, "project", problem)
 	}
+	l.keep(targets)
+	if len(targets) == 0 {
+		if since, err := e.Store.PendingSince(); err != nil || !since.IsZero() {
+			targets = append(targets, watcher.Target{Key: unsent})
+		}
+	}
 	return targets, nil
 }
 
 // watchSave saves one project, and notes whether that worked.
 func (a *app) watchSave(l *watchLog, key string) error {
+	if key == unsent {
+		err := a.sendRest(l)
+		l.alerts.failing(key, "", err)
+		return err
+	}
 	r, err := a.saveQuietly(l, key)
 	problem := err
 	for _, reasons := range []map[string]capture.Reason{r.Result.Held, r.Result.Skipped} {
@@ -165,7 +204,25 @@ func (a *app) watchSave(l *watchLog, key string) error {
 		}
 	}
 	l.alerts.failing(key, l.name(key, ""), problem)
+	// Trying again soon is of no use then. But it must not be forgotten at the end.
+	l.mu.Lock()
+	l.unread[key] = err == nil && problem != nil
+	l.mu.Unlock()
 	return err
+}
+
+// sendRest pushes what is left when no project can be saved.
+func (a *app) sendRest(l *watchLog) error {
+	e, err := a.quietEngine()
+	if err != nil {
+		return err
+	}
+	r, err := e.Publish()
+	if err != nil {
+		return err //nolint:wrapcheck // says what to do
+	}
+	l.pushed(e, r)
+	return nil
 }
 
 func (a *app) saveQuietly(l *watchLog, key string) (r engine.Report, err error) {
@@ -179,6 +236,9 @@ func (a *app) saveQuietly(l *watchLog, key string) (r engine.Report, err error) 
 	}
 	place, ok := record.Projects[key]
 	if !ok {
+		if !home.HasRecord(a.home) {
+			return r, errLost
+		}
 		return r, nil // forgotten meanwhile
 	}
 	p, _, err := e.ProjectFor(place.Path)
@@ -198,6 +258,12 @@ func (a *app) saveQuietly(l *watchLog, key string) (r engine.Report, err error) 
 	if err != nil {
 		return r, err //nolint:wrapcheck // says what to do
 	}
+	l.pushed(e, r)
+	return r, nil
+}
+
+// pushed prints whether the saves left this machine.
+func (l *watchLog) pushed(e *engine.Engine, r engine.Report) {
 	push := ""
 	switch r.Push {
 	case history.Offline, history.Rejected:
@@ -208,7 +274,6 @@ func (a *app) saveQuietly(l *watchLog, key string) (r engine.Report, err error) 
 	}
 	l.note("", "", "push", push)
 	l.pushAlerts(e, r.Push)
-	return r, nil
 }
 
 // attention prints what a save could not do as usual.
@@ -299,10 +364,72 @@ type watchLog struct {
 	out    *os.File // the same file, as the system opened it
 	alerts *alerts  // nil in a terminal
 
-	mu    sync.Mutex
-	last  map[string]string
-	names map[string]string // of the projects, by key
-	trim  string            // why the log could not be kept small
+	mu     sync.Mutex
+	last   map[string]string
+	names  map[string]string // of the projects, by key
+	unread map[string]bool   // the projects whose last save left out an unreadable file
+	trim   string            // why the log could not be kept small
+
+	telling sync.Mutex
+	service *home.Running // what `aimd service` is told, nil in a terminal
+	told    bool
+}
+
+// listed tells `aimd service` whether the projects are known. The first time, that also
+// says that the service is at work.
+func (l *watchLog) listed(problem error) {
+	l.telling.Lock()
+	defer l.telling.Unlock()
+	now := ""
+	if problem != nil {
+		now = oneLine(problem.Error())
+	}
+	if l.service == nil || l.service.Unsaved != "" || l.told && l.service.Problem == now {
+		return
+	}
+	l.service.Problem = now
+	err := l.service.Save(l.a.home)
+	l.told = err == nil
+	if err != nil {
+		l.note("", "", "telling", "`aimd service status` cannot know how this goes: "+oneLine(err.Error()))
+	}
+}
+
+// ended tells `aimd service stop` why the last save failed.
+func (l *watchLog) ended(why error) error {
+	l.telling.Lock()
+	defer l.telling.Unlock()
+	if l.service == nil {
+		return nil
+	}
+	l.service.Unsaved = oneLine(why.Error())
+	return l.service.Save(l.a.home) //nolint:wrapcheck // says what happened
+}
+
+// keep forgets the trouble with projects that are not watched any more.
+func (l *watchLog) keep(targets []watcher.Target) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	maps.DeleteFunc(l.unread, func(key string, _ bool) bool {
+		return !slices.ContainsFunc(targets, func(t watcher.Target) bool { return t.Key == key })
+	})
+}
+
+// unreadable returns an error if files were left out of the last saves.
+func (l *watchLog) unreadable() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var names []string
+	for key, unread := range l.unread {
+		if unread {
+			names = append(names, cmp.Or(l.names[key], key))
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	slices.Sort(names)
+	return fmt.Errorf("a file cannot be read in: %s", strings.Join(names, ", "))
 }
 
 func (l *watchLog) print(s string) {

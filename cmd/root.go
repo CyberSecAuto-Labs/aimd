@@ -43,6 +43,7 @@ type app struct {
 	in *bufio.Reader
 
 	home, store, machine string
+	nameless             error // why there is no name of this machine
 	dryRun, verbose, yes bool
 	color                string
 }
@@ -127,8 +128,9 @@ func (a *app) prepare() (err error) {
 	if a.home, err = home.Dir(); err != nil {
 		return fmt.Errorf("finding aimd's folder: %w", err)
 	}
+	// Not every command needs it. The service can be stopped with a damaged config.
 	if a.machine, err = home.Machine(a.machine); err != nil {
-		return fmt.Errorf("finding this machine's name: %w", err)
+		a.nameless = fmt.Errorf("finding this machine's name: %w", err)
 	}
 	if a.store == "" {
 		a.store = filepath.Join(a.home, "store")
@@ -153,6 +155,9 @@ func (a *app) open() (*engine.Engine, error) {
 	}
 	if err != nil {
 		return nil, fmt.Errorf("starting aimd: %w", err)
+	}
+	if a.nameless != nil {
+		return nil, a.nameless
 	}
 	s, err := history.Open(a.store, c.Remote)
 	if errors.Is(err, history.ErrNoStore) {
