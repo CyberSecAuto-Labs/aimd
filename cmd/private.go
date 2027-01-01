@@ -5,17 +5,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/CyberSecAuto-Labs/aimd/internal/home"
 )
 
-// tightenPrivateDirs removes other users' access to ~/.aimd and the store inside
-// it, repairing folders that an earlier version created with the default mode. A
+// tightenPrivateDirs removes other users' access to aimd's folder and the store
+// inside it, repairing folders that an earlier version created with the default mode. A
 // store kept elsewhere through --store is the user's to manage and is left alone.
 func tightenPrivateDirs(storeDir string) error {
-	home, err := os.UserHomeDir()
+	aimdDir, err := home.Dir()
 	if err != nil {
-		return nil //nolint:nilerr // no home directory means no ~/.aimd to protect
+		return nil //nolint:nilerr // no such folder, so nothing to protect
 	}
-	aimdDir := filepath.Join(home, ".aimd")
 	if filepath.Dir(filepath.Clean(storeDir)) != aimdDir {
 		return nil
 	}
