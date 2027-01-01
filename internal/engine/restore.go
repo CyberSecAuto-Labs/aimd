@@ -623,7 +623,7 @@ func (w *restoring) searchable() error {
 // look compares the project with the last save without saving or asking anything.
 func (s *session) look(info history.Info, ask capture.Asker) (capture.Result, error) {
 	r, err := capture.Scan(capture.Input{
-		Dir: s.dir, Info: info, Last: s.last, Answers: s.record.Answers[s.p.Key], Ask: ask,
+		Dir: s.dir, Info: info, Last: s.last, Answers: s.knownAnswers(), Moved: s.moved, Ask: ask,
 		Unrestored: s.record.Projects[s.p.Key].Unrestored,
 		Write:      func(b []byte) (history.BlobID, error) { return s.e.Store.BlobID(b), nil },
 	})

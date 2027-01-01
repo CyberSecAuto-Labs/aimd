@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+
+	"github.com/CyberSecAuto-Labs/aimd/internal/redact"
 )
 
 // DeriveKey normalizes a git remote URL to a filesystem-safe project key.
 //
 // Normalization rules (applied in order):
-//  1. Strip protocol prefix: git@, https://, http://, ssh://
+//  1. Strip the protocol, such as https:// or ssh://, or a leading git@, and for
+//     web addresses whatever follows a '?' or '#'
 //  2. Strip user info ('user@') only when the '@' is in the authority
 //     (before the first '/'); an '@' inside the path never truncates the host
 //  3. Drop an explicit SSH port (':<digits>'); otherwise convert the scp ':'
@@ -40,13 +43,12 @@ func SameRemote(a, b string) bool {
 
 // normalize returns "host/path" for all the ways to write an address.
 func normalize(s string) string {
-
-	// Step 1: Strip protocol prefixes.
-	for _, prefix := range []string{"ssh://", "https://", "http://", "git@"} {
-		if strings.HasPrefix(s, prefix) {
-			s = strings.TrimPrefix(s, prefix)
-			break
-		}
+	// Step 1: Strip the protocol. A query can hold a token.
+	s = redact.URL(s)
+	if _, rest, ok := strings.Cut(s, "://"); ok {
+		s = rest
+	} else {
+		s = strings.TrimPrefix(s, "git@")
 	}
 
 	// Step 2: Strip user info ('user@') only when '@' occurs in the authority

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/CyberSecAuto-Labs/aimd/internal/engine"
 )
 
 var errNeedsYes = errors.New("this needs your confirmation: run it in a terminal, or with --yes")
@@ -14,6 +16,11 @@ type asker struct{ a *app }
 // Secret asks whether a likely secret may be saved.
 func (k asker) Secret(path string) (save, answered bool) {
 	return k.a.confirm(fmt.Sprintf("%s looks like a secret. Save it to your private store?", path))
+}
+
+// Moved asks whether to go on with a tracked path under its new name.
+func (k asker) Moved(m engine.Move) (follow, answered bool) {
+	return k.a.confirm(fmt.Sprintf("%s is now %s, where Git can see it. Hide and save it there?", shown(m.From), shown(m.To)))
 }
 
 // Deletions asks whether missing files are really deleted.

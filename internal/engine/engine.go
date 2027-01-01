@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/CyberSecAuto-Labs/aimd/internal/capture"
 	"github.com/CyberSecAuto-Labs/aimd/internal/history"
 	"github.com/CyberSecAuto-Labs/aimd/internal/home"
 	"github.com/CyberSecAuto-Labs/aimd/internal/lock"
@@ -30,7 +29,7 @@ type Engine struct {
 	Home    string // aimd's own folder
 	Store   *history.Store
 	Machine string
-	Ask     capture.Asker // nil when there is nobody to ask
+	Ask     Asker // nil when there is nobody to ask
 	Now     func() time.Time
 	// LockWait is how long to wait for another aimd, lock.DefaultTimeout if zero.
 	LockWait time.Duration
@@ -76,7 +75,10 @@ type session struct {
 	// is a newer backup, which replaced says.
 	last     history.Tree
 	replaced bool
-	release  func()
+	// answers about secrets, if they differ from what is recorded.
+	answers map[string]home.Answer
+	moved   []string // tracked paths that nobody said whether to follow
+	release func()
 }
 
 // begin takes the lock, then looks at the project again, which may have changed since
@@ -165,6 +167,10 @@ func (s *session) unchanged() error {
 func (s *session) open() (err error) {
 	if err := errors.Join(s.e.checkPlace(s.p.Root), checkGitDir(s.p.gitDir)); err != nil {
 		return err
+	}
+	if project.SameRemote(s.p.RemoteURL, s.e.Store.Address()) {
+		return fmt.Errorf("%w: %s is pushed to the repository that aimd saves into, so whoever can read the project could read its private files; aimd needs a repository of its own",
+			ErrRefusedPlace, s.p.Root)
 	}
 	s.info, s.files, err = s.e.Store.Load(s.head, s.p.Key)
 	switch {

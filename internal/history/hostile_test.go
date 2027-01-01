@@ -2,6 +2,7 @@ package history_test
 
 import (
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -161,10 +162,13 @@ func TestMissingContentIsWrittenAgain(t *testing.T) {
 	}
 }
 
-// remoteWith returns a remote whose main branch holds the given files.
+// remoteWith returns a remote whose main branch holds the given files, next to another
+// project that aimd saved.
 func remoteWith(t *testing.T, msg string, files map[string]string) string {
 	t.Helper()
 	remote := testkit.NewRemote(t)
+	files = maps.Clone(files)
+	files["projects/other/project.json"] = `{"format":1,"name":"other","tracked":[]}`
 	var index strings.Builder
 	for p, content := range files {
 		blob := strings.TrimSpace(testkit.GitIn(t, remote, []byte(content), "hash-object", "-w", "--stdin"))

@@ -68,6 +68,11 @@ func (a mustNotAsk) Deletions(paths []string) (record, answered bool) {
 	return true, true
 }
 
+func (a mustNotAsk) Moved(m engine.Move) (follow, answered bool) {
+	a.t.Errorf("asked about following %+v", m)
+	return true, true
+}
+
 func TestStatusClean(t *testing.T) {
 	t.Parallel()
 	w := tracked(t)

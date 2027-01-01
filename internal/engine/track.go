@@ -147,7 +147,7 @@ func (e *Engine) Untrack(given string) (Report, error) {
 	inFolder := len(info.Tracked) == before && covered(info, rel) &&
 		!excepted(info, rel)
 	if len(info.Tracked) == before && !inFolder {
-		return s.finishUntrack(given)
+		return s.finishUntrack(given, rel)
 	}
 	info.Except = slices.DeleteFunc(slices.Clone(info.Except), func(x string) bool {
 		return !covered(info, x) || (inFolder && under(x, rel))
@@ -183,16 +183,22 @@ func isFile(path string) bool {
 }
 
 // finishUntrack reports that a path is not tracked. An earlier try may have been
-// stopped right after it recorded that, so this does what came next, without saving
-// anything.
-func (s *session) finishUntrack(given string) (Report, error) {
+// stopped right after it recorded that, or another aimd may still hide the path, so
+// this does what came next, without saving anything.
+func (s *session) finishUntrack(given, rel string) (Report, error) {
 	r := Report{Project: s.p, Commit: s.head}
 	if s.e.DryRun {
 		return r, fmt.Errorf("%s: %w", given, ErrNotTracked)
 	}
-	if err := s.hide(&r, s.info.Tracked, true); err != nil {
+	others, err := hide.Others(s.dir, s.info.Tracked)
+	if err != nil {
+		return r, fmt.Errorf("looking at what is hidden from git: %w", err)
+	}
+	others = slices.DeleteFunc(others, func(p string) bool { return rel != "" && !under(onThisSystem(p), onThisSystem(rel)) })
+	if err := s.hide(&r, s.info.Tracked, true, others...); err != nil {
 		return r, err
 	}
+	r.Shown = len(others) > 0
 	if len(s.info.Tracked) == 0 {
 		if _, err := hide.Searchable(s.dir, hide.Rules{}); err != nil {
 			return r, fmt.Errorf("removing the rules for search: %w", err)

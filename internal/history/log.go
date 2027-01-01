@@ -2,6 +2,7 @@ package history
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -61,6 +62,44 @@ func (s *Store) LastSave(key, except string) (id CommitID, newest bool, err erro
 		newest = false
 	}
 	return "", false, nil
+}
+
+// EverTracked returns every path of a project that was tracked at some time up to a
+// commit.
+func (s *Store) EverTracked(at CommitID, key string) ([]string, error) {
+	if err := checkKey(key); err != nil {
+		return nil, fmt.Errorf("project key %q: %w", key, err)
+	}
+	if at == "" {
+		return nil, nil
+	}
+	out, err := s.git("--literal-pathspecs", "log", "-m", "--format=", "--raw", "--no-abbrev", "--no-renames", string(at), "--", projects+key+"/"+infoName)
+	if err != nil {
+		return nil, err
+	}
+	var ids, paths []string
+	for _, l := range strings.Split(string(out), "\n") {
+		// :100644 100644 <old id> <new id> M<tab><path>
+		if f := strings.Fields(l); len(f) > 4 && f[1] == modeFile && !slices.Contains(ids, f[3]) {
+			ids = append(ids, f[3])
+		}
+	}
+	for _, id := range ids {
+		data, err := s.ReadBlob(BlobID(id))
+		if err != nil {
+			return nil, err
+		}
+		info, err := parseInfo(data)
+		if err != nil {
+			continue // written by another version; nothing depends on all of them
+		}
+		for _, t := range info.Tracked {
+			if !slices.Contains(paths, t.Path) {
+				paths = append(paths, t.Path)
+			}
+		}
+	}
+	return paths, nil
 }
 
 // Log lists the saves that changed path, newest first: a file, a folder, or
