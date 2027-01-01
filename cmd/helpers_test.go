@@ -20,6 +20,8 @@ import (
 type user struct {
 	*testkit.World
 	t *testing.T
+
+	program string // the installed aimd, may be empty
 }
 
 // newUser returns a user who has run init and is in the Git project, in which nothing
@@ -62,7 +64,7 @@ func (u *user) answer(typed string, args ...string) (string, error) {
 func (u *user) exec(typed string, terminal bool, args ...string) (string, error) {
 	u.t.Helper()
 	var out bytes.Buffer
-	c := cmd.New(cmd.Env{In: strings.NewReader(typed), Out: &out, Err: &out, Terminal: terminal})
+	c := cmd.New(cmd.Env{In: strings.NewReader(typed), Out: &out, Err: &out, Terminal: terminal, Program: u.program})
 	c.SetArgs(args)
 	err := c.ExecuteContext(context.Background())
 	return out.String(), err //nolint:wrapcheck // compared by tests
