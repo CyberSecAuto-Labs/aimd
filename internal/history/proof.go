@@ -39,7 +39,7 @@ func (s *Store) savedAt(p Proof) (File, error) {
 		return File{}, fmt.Errorf("%s is not an ordinary file in the save %s", p.path, p.commit)
 	}
 	// It must be possible to get the content back, not only to name it.
-	if err := s.checkBlobs(map[BlobID]bool{BlobID(e.id): true}); err != nil {
+	if err := s.CheckBlobs(map[BlobID]bool{BlobID(e.id): true}); err != nil {
 		return File{}, err
 	}
 	return File{Blob: BlobID(e.id), Exec: e.mode == modeExec}, nil

@@ -562,8 +562,8 @@ func (s *Store) ReadBlob(id BlobID) ([]byte, error) {
 	return b, nil
 }
 
-// checkBlobs reads blobs back and returns an error unless each has its content.
-func (s *Store) checkBlobs(ids map[BlobID]bool) error {
+// CheckBlobs reads blobs back and returns an error unless each has its content.
+func (s *Store) CheckBlobs(ids map[BlobID]bool) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -581,25 +581,25 @@ func (s *Store) checkBlobs(ids map[BlobID]bool) error {
 	for range ids {
 		header, err := buf.ReadString('\n')
 		if err != nil {
-			return fmt.Errorf("reading the save back: %w", err)
+			return fmt.Errorf("the store in %s is damaged: %w", s.dir, err)
 		}
 		f := strings.Fields(header)
 		if len(f) != 3 || f[1] != "blob" {
-			return fmt.Errorf("the store is damaged: %s", strings.TrimSpace(header))
+			return fmt.Errorf("the store in %s is damaged: %s", s.dir, strings.TrimSpace(header))
 		}
 		size, err := strconv.ParseInt(f[2], 10, 64)
 		if err != nil {
-			return fmt.Errorf("reading the save back: %w", err)
+			return fmt.Errorf("the store in %s is damaged: %w", s.dir, err)
 		}
 		h := s.newBlobHash(size)
 		if _, err := io.CopyN(h, buf, size); err != nil {
-			return fmt.Errorf("reading the save back: %w", err)
+			return fmt.Errorf("the store in %s is damaged: %w", s.dir, err)
 		}
 		if _, err := buf.Discard(1); err != nil {
-			return fmt.Errorf("reading the save back: %w", err)
+			return fmt.Errorf("the store in %s is damaged: %w", s.dir, err)
 		}
 		if hex.EncodeToString(h.Sum(nil)) != f[0] {
-			return fmt.Errorf("the store is damaged: %s has other content", f[0])
+			return fmt.Errorf("the store in %s is damaged: %s has other content", s.dir, f[0])
 		}
 	}
 	return nil

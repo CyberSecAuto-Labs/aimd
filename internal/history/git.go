@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -79,7 +80,13 @@ type command struct {
 	limit time.Duration
 }
 
-func (c command) run() ([]byte, error) {
+// gitLock is locked by every git command that aimd runs in the store, for as long as
+// the command runs, even if aimd itself is gone by then.
+const gitLock = "aimd-git.lock"
+
+// prepare returns the command ready to start. The caller must call release once it was
+// started or is not needed.
+func (c command) prepare(ctx context.Context) (cmd *exec.Cmd, release func(), err error) {
 	full := []string{"-C", c.dir}
 	if !c.fresh {
 		// Named outright, because the repository's own settings can point its
@@ -87,13 +94,7 @@ func (c command) run() ([]byte, error) {
 		full = append(full, "--git-dir="+filepath.Join(c.dir, ".git"), "--work-tree="+c.dir)
 	}
 	full = append(full, settings...)
-	ctx := context.Background()
-	if c.limit > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, c.limit)
-		defer cancel()
-	}
-	cmd := gitcmd.CommandContext(ctx, append(full, c.args...)...)
+	cmd = gitcmd.CommandContext(ctx, append(full, c.args...)...)
 	// After a timeout, let git stop its helpers. One that stays, such as ssh, must
 	// not keep us waiting for its output.
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
@@ -105,6 +106,47 @@ func (c command) run() ([]byte, error) {
 	if c.quiet {
 		cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=false", "SSH_ASKPASS=false", "SSH_ASKPASS_REQUIRE=force")
 	}
+	release = func() {}
+	// Transfers may start helpers that stay, such as one that remembers passwords, and
+	// would keep the lock.
+	if !c.fresh && c.limit == 0 {
+		f, err := os.Open(filepath.Join(c.dir, ".git", gitLock))
+		if errors.Is(err, fs.ErrNotExist) {
+			return cmd, release, nil // the first ClearLeftovers makes it
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("git %s: %w", c.args[0], err)
+		}
+		if err := flock(f, syscall.LOCK_SH); err != nil {
+			_ = f.Close()
+			return nil, nil, fmt.Errorf("git %s: %w", c.args[0], err)
+		}
+		cmd.ExtraFiles = []*os.File{f}
+		release = func() { _ = f.Close() } // git has its own copy
+	}
+	return cmd, release, nil
+}
+
+func flock(f *os.File, how int) error {
+	for {
+		if err := syscall.Flock(int(f.Fd()), how); !errors.Is(err, syscall.EINTR) {
+			return err //nolint:wrapcheck // the callers say what this was for
+		}
+	}
+}
+
+func (c command) run() ([]byte, error) {
+	ctx := context.Background()
+	if c.limit > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.limit)
+		defer cancel()
+	}
+	cmd, release, err := c.prepare(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	cmd.Stdin = bytes.NewReader(c.in)
 	var out, errOut bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errOut
