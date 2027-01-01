@@ -1,5 +1,7 @@
 version: 2
 
+# GoReleaser only builds. scripts/publish.sh publishes the files after they were scanned.
+
 project_name: aimd
 
 before:
@@ -54,7 +56,6 @@ homebrew_casks:
   - repository:
       owner: CyberSecAuto-Labs
       name: homebrew-tap
-      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
     homepage: "https://github.com/CyberSecAuto-Labs/aimd"
     description: "Private AI context files for your projects, saved in your own Git repository"
     completions:
@@ -108,9 +109,6 @@ nfpms:
         dst: /usr/share/zsh/site-functions/_aimd
       - src: completions/aimd.fish
         dst: /usr/share/fish/vendor_completions.d/aimd.fish
-
-release:
-  prerelease: auto
 
 changelog:
   use: github
