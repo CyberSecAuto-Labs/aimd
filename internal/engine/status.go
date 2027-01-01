@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/CyberSecAuto-Labs/aimd/internal/capture"
 	"github.com/CyberSecAuto-Labs/aimd/internal/hide"
@@ -36,45 +37,80 @@ func (s Status) Clean() bool {
 		len(s.OtherBranches)+len(s.Leftovers)+s.Unpushed+len(s.Warnings) == 0 && !s.UnknownSaves
 }
 
+// statusTries limits how often Status starts again because of saves that came in.
+const statusTries = 3
+
 // Status compares a project with its last save. It writes nothing, asks nothing and
 // does not wait for other commands.
 func (e *Engine) Status(p Project) (st Status, err error) {
+	for range statusTries {
+		var at, now history.CommitID
+		if st, at, err = e.status(p); err != nil {
+			return st, err
+		}
+		// Half from before a save and half from after it, a status could call an edit
+		// saved that is not.
+		if now, err = e.Store.Head(); err != nil {
+			return st, fmt.Errorf("the private store: %w", err)
+		}
+		if now == at {
+			return st, nil
+		}
+	}
+	st.Warnings = append(st.Warnings, "another aimd is saving right now, so this may be out of date; try again")
+	return st, nil
+}
+
+// status also returns the save it compared with.
+func (e *Engine) status(p Project) (st Status, at history.CommitID, err error) {
 	s, err := e.load()
 	if err != nil {
-		return st, err
+		return st, "", err
 	}
+	at = s.head
 	if s, err = s.start(p); err != nil {
-		return st, err
+		return st, at, err
 	}
 	defer s.end()
 	if !s.inStore {
-		return st, fmt.Errorf("%s: %w", s.p.Root, ErrNotTracked)
+		return st, at, fmt.Errorf("%s: %w", s.p.Root, ErrNotTracked)
 	}
 	r, err := s.look(s.info)
 	if err != nil {
-		return st, err
+		return st, at, err
 	}
 	st = Status{Tracked: s.info.Tracked, Changed: r.Changed, New: r.New, Deleted: r.Deleted, Held: r.Held, Skipped: r.Skipped}
 	if err := s.lookAtGit(&st); err != nil {
-		return st, err
+		return st, at, err
 	}
 	if st.Leftovers, err = s.unsaved(); err != nil {
-		return st, err
+		return st, at, err
 	}
 	if st.Unpushed, st.UnknownSaves, err = e.Store.Pending(); err != nil {
-		return st, fmt.Errorf("comparing with your private repository: %w", err)
+		return st, at, fmt.Errorf("comparing with your private repository: %w", err)
 	}
-	if st.Warnings, err = hide.SearchProblems(s.dir, searchRules(s.info, r)); err != nil {
-		return st, fmt.Errorf("checking the rules for search: %w", err)
+	search, err := hide.SearchProblems(s.dir, searchRules(s.info, r))
+	if err != nil {
+		return st, at, fmt.Errorf("checking the rules for search: %w", err)
 	}
+	st.Warnings = append(st.Warnings, search...)
 	changed, err := s.dir.ChangedCopies()
 	if err != nil {
-		return st, fmt.Errorf("looking at replaced files: %w", err)
+		return st, at, fmt.Errorf("looking at replaced files: %w", err)
 	}
 	for _, where := range changed {
 		st.Warnings = append(st.Warnings, "another program changed an old copy of .git/info/exclude or .ignore, which aimd keeps at "+where)
 	}
-	return st, nil
+	return st, at, nil
+}
+
+// unreadBranches returns the warning about branches that could not be looked at.
+func unreadBranches(names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	return []string{"this is a partial clone without the files of " + strings.Join(names, ", ") +
+		", so aimd cannot tell whether switching there would replace tracked files"}
 }
 
 func (s *session) lookAtGit(st *Status) (err error) {
@@ -84,9 +120,11 @@ func (s *session) lookAtGit(st *Status) (err error) {
 	if st.InGit, err = hide.InProjectGit(s.p.Root, s.info.Tracked); err != nil {
 		return fmt.Errorf("looking into the project's git: %w", err)
 	}
-	if st.OtherBranches, err = hide.OnOtherBranches(s.p.Root, s.info.Tracked); err != nil {
+	var unread []string
+	if st.OtherBranches, unread, err = hide.OnOtherBranches(s.p.Root, s.info.Tracked); err != nil {
 		return fmt.Errorf("looking at the project's other branches: %w", err)
 	}
+	st.Warnings = append(st.Warnings, unreadBranches(unread)...)
 	err = hide.Verify(s.dir, s.info.Tracked)
 	var visible *hide.VisibleError
 	if errors.As(err, &visible) {
@@ -181,6 +219,8 @@ func (s *session) known(key string) (Known, error) {
 	switch {
 	case !exists(place.Path):
 		k.Problem = errors.Join(k.Problem, movedTo(place.Path, "that folder is gone"))
+	case !isStill(place):
+		k.Problem = errors.Join(k.Problem, movedTo(place.Path, "there is a different folder now"))
 	case err != nil:
 		k.Problem = errors.Join(k.Problem, err)
 	case now.Key != key || now.Root != place.Path:
@@ -194,7 +234,8 @@ func (s *session) known(key string) (Known, error) {
 
 // Forget takes aimd's entries out of a project and drops it from this machine's
 // records, and with fromStore from the store as well. Its files stay, also in the
-// history, but git can see them afterwards. Only the project's key counts.
+// history, but git can see them afterwards. Only the project's key counts. If the
+// project is gone already, this pushes a removal that could not be pushed before.
 func (e *Engine) Forget(p Project, fromStore bool) (Report, error) {
 	s, err := e.enter()
 	if err != nil {
@@ -208,17 +249,24 @@ func (e *Engine) Forget(p Project, fromStore bool) (Report, error) {
 		return Report{Project: p}, fmt.Errorf("the private store: %w", err)
 	}
 	if !here && !inStore {
-		return Report{Project: p}, fmt.Errorf("%s: %w", p.Key, ErrNotTracked)
+		return s.finishForget(p, fromStore)
 	}
 	s.p = Project{Key: p.Key, Name: info.Name, Root: place.Path, Git: place.Git}
 	r := Report{Project: s.p, Commit: s.head}
 	if e.DryRun {
 		return r, nil
 	}
-	if here && isStill(place) {
-		if err := s.clearProject(&r); err != nil {
+	if here {
+		why, err := s.openForgotten(place)
+		if err != nil {
 			return r, err
 		}
+		if here = why == ""; !here {
+			r.Warnings = append(r.Warnings, fmt.Sprintf("aimd's lines in .git/info/exclude and .ignore stay as they are, because %s", why))
+		} else if r.Kept, err = s.tidy(); err != nil {
+			return r, err
+		}
+		r.Commit = s.head
 	}
 	if fromStore && inStore {
 		if err := e.step("commit"); err != nil {
@@ -227,6 +275,12 @@ func (e *Engine) Forget(p Project, fromStore bool) (Report, error) {
 		change := history.Change{Parent: s.head, Key: p.Key, Info: info, Remove: true, Verb: "remove", Machine: e.Machine}
 		if r.Commit, r.Made, err = e.Store.Commit(change); err != nil {
 			return r, fmt.Errorf("removing the project from the store: %w", err)
+		}
+	}
+	// Only now. Until the removal is saved, git must not see the files.
+	if here {
+		if err := s.unhide(&r); err != nil {
+			return r, err
 		}
 	}
 	if fromStore {
@@ -246,30 +300,60 @@ func (e *Engine) Forget(p Project, fromStore bool) (Report, error) {
 	return r, nil
 }
 
+// finishForget pushes an earlier removal, if there is one to push.
+func (s *session) finishForget(p Project, fromStore bool) (Report, error) {
+	r := Report{Project: p, Commit: s.head}
+	none := fmt.Errorf("%s: %w", p.Key, ErrNotTracked)
+	if !fromStore || s.head == "" || s.e.DryRun {
+		return r, none
+	}
+	if err := s.publish(&r); err != nil || r.Push != history.Pushed {
+		return r, errors.Join(none, err)
+	}
+	return r, nil
+}
+
 // isStill reports whether the recorded folder is where it was.
 func isStill(place home.Place) bool {
 	fi, err := os.Stat(place.Path)
 	return err == nil && inode(fi) == place.Ino
 }
 
-// clearProject takes aimd's entries out of the project, if its folder still is what
-// it was.
-func (s *session) clearProject(r *Report) error {
-	if now, err := at(s.p.Root); err == nil {
-		// Without the remote, which may have changed: that is one reason to forget.
-		s.p.Git, s.p.gitDir = now.Git, now.gitDir
-	} else {
-		s.p.Git = false
-		r.Warnings = append(r.Warnings, fmt.Sprintf("aimd's lines in .git/info/exclude stay: %v", err))
+// openForgotten opens the folder of a project that is being removed. If that is not
+// the folder aimd wrote its lines into, or git cannot say so, it returns why.
+func (s *session) openForgotten(place home.Place) (why string, err error) {
+	if !isStill(place) {
+		return fmt.Sprintf("the project is not at %s any more", place.Path), nil
+	}
+	now, err := at(place.Path)
+	if err != nil {
+		return fmt.Sprintf("git cannot read %s: %v", place.Path, err), nil //nolint:nilerr // a reason, not a failure
+	}
+	if now.Git != place.Git {
+		return fmt.Sprintf("%s has become another kind of project", place.Path), nil
+	}
+	// Without the remote, which may have changed: that is one reason to forget.
+	s.p.gitDir = now.gitDir
+	for key, other := range s.record.Projects {
+		if key != s.p.Key && sharesGit(other, &s.p) {
+			return fmt.Sprintf("%s shares its repository with %s", place.Path, other.Path), nil
+		}
+	}
+	if s.e.beforeOpen != nil {
+		s.e.beforeOpen()
 	}
 	if err := s.open(); err != nil {
-		return err
+		return "", err
 	}
-	var err error
-	if r.Kept, err = s.tidy(); err != nil {
-		return err
+	// The folder that is open now counts, whatever was there a moment ago.
+	if _, ino := s.dir.ID(); ino != place.Ino || s.dir.StillThere() != nil {
+		return fmt.Sprintf("the project is not at %s any more", place.Path), nil //nolint:nilerr // a reason, not a failure
 	}
-	r.Commit = s.head
+	return "", nil
+}
+
+// unhide takes aimd's entries out of the open project.
+func (s *session) unhide(r *Report) error {
 	if err := s.e.step("unhide"); err != nil {
 		return err
 	}

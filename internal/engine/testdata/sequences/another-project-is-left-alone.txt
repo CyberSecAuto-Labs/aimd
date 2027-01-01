@@ -1,0 +1,5 @@
+# Saving one project must not touch the files of another, saved or not.
+edit app notes/a 0
+edit plain todo/y 0
+save plain - 0
+want app notes/a 1

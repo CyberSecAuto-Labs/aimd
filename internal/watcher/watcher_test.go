@@ -15,6 +15,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 
 	"github.com/CyberSecAuto-Labs/aimd/internal/history"
+	"github.com/CyberSecAuto-Labs/aimd/internal/testkit"
 )
 
 // watched is a watcher at work on project folders, with a Save that only takes notes.
@@ -30,6 +31,7 @@ type watched struct {
 	fail    func(key string) error
 	logs    []string
 	stop    func() error
+	ticks   chan time.Time // one sweep for each
 }
 
 const app = "app"
@@ -39,11 +41,17 @@ const never = time.Hour
 
 func watch(t *testing.T, quiet, longest, sweep time.Duration, tracked ...string) *watched {
 	t.Helper()
+	return watchAfter(t, nil, quiet, longest, sweep, tracked...)
+}
+
+// watchAfter is watch with something to do before the watcher starts.
+func watchAfter(t *testing.T, before func(f *watched), quiet, longest, sweep time.Duration, tracked ...string) *watched {
+	t.Helper()
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &watched{t: t, root: root}
+	f := &watched{t: t, root: root, ticks: make(chan time.Time)}
 	for _, p := range tracked {
 		if strings.HasSuffix(p, "/") {
 			f.mkdir(p)
@@ -75,6 +83,12 @@ func watch(t *testing.T, quiet, longest, sweep time.Duration, tracked ...string)
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if sweep == never {
+		f.w.ticks = f.ticks
+	}
+	if before != nil {
+		before(f)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -216,28 +230,29 @@ func TestNewSubfolderIsWatched(t *testing.T) {
 	f.wait(app, n+1)
 }
 
+// One sweep is enough to watch a folder that was moved away and made again.
 func TestRecreatedFolderIsWatched(t *testing.T) {
 	t.Parallel()
-	f := watch(t, quick, never, 200*time.Millisecond, "notes/")
+	f := watch(t, quick, never, never, "notes/")
 	f.wait(app, 1)
 	if err := os.Rename(f.path("notes"), f.path("away")); err != nil {
 		t.Fatal(err)
 	}
 	f.mkdir("notes")
-	time.Sleep(500 * time.Millisecond) // for one sweep
-	f.w.cfg.Log("sweeps end here")
-	watching := f.w.fs.WatchList()
-	if !slices.Contains(watching, f.path("notes")) {
-		t.Fatalf("watching %q", watching)
-	}
-	pending := func() bool { return slices.Contains(f.w.wait.Pending(), app) }
-	seen := false
-	for end := time.Now().Add(5 * time.Second); !seen && time.Now().Before(end); time.Sleep(time.Millisecond) {
-		f.write("notes/a")
-		seen = pending()
-	}
-	if !seen {
-		t.Error("a change in the new folder is not noticed")
+	f.sweep()
+	n := f.count(app)
+	f.write("notes/a")
+	f.wait(app, n+1)
+}
+
+// sweep does one sweep and waits until all it leads to is over.
+func (f *watched) sweep() {
+	f.t.Helper()
+	n := f.count(app)
+	f.ticks <- time.Now()
+	f.wait(app, n+1)
+	for before := n; before != f.count(app); time.Sleep(300 * time.Millisecond) {
+		before = f.count(app)
 	}
 }
 
@@ -283,37 +298,168 @@ func TestBusyStoreRetries(t *testing.T) {
 
 func TestOverflowSchedulesEveryProject(t *testing.T) {
 	t.Parallel()
-	f := watch(t, quick, never, never, "notes/")
-	f.mu.Lock()
-	f.targets = append(f.targets, target("other", filepath.Dir(f.root)))
-	f.mu.Unlock()
+	f := watchAfter(t, func(f *watched) {
+		f.targets = append(f.targets, target("other", filepath.Dir(f.root)))
+	}, quick, never, never, "notes/")
 	f.wait(app, 1)
+	f.wait("other", 1)
 	f.w.fs.Errors <- fsnotify.ErrEventOverflow
 	f.wait(app, 2)
-	f.wait("other", 1)
+	f.wait("other", 2)
 	// Any other problem does not stop it either.
 	f.w.fs.Errors <- errors.New("something else")
+	f.wait("other", 3)
+	f.calm(app)
+	n := f.count(app)
 	f.write("notes/a")
-	f.wait(app, 3)
+	f.wait(app, n+1)
 }
 
 func TestNewlyTrackedPathWithoutRestart(t *testing.T) {
 	t.Parallel()
-	f := watch(t, quick, never, 150*time.Millisecond, "notes/")
+	f := watch(t, quick, never, never, "notes/")
 	f.wait(app, 1)
 	f.mkdir("more")
 	f.mu.Lock()
 	f.targets = []Target{target(app, f.root, "more/")}
 	f.mu.Unlock()
-	for end := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		watching := f.w.fs.WatchList()
-		if slices.Equal(watching, []string{f.path("more")}) {
-			return
+	f.sweep()
+	if watching := f.w.fs.WatchList(); !slices.Equal(watching, []string{f.path("more")}) {
+		t.Errorf("watching %q", watching)
+	}
+	n := f.count(app)
+	f.write("notes/a")
+	f.calm(app)
+	f.write("more/a")
+	f.wait(app, n+1)
+}
+
+func TestRemovedProjectIsNotTriedAgain(t *testing.T) {
+	t.Parallel()
+	f := watch(t, quick, never, never, "notes/")
+	f.wait(app, 1)
+	f.mu.Lock()
+	f.targets = append(f.targets, target("other", f.root, "other/"))
+	f.fail = func(key string) error {
+		if key == app {
+			return errors.New("not tracked")
 		}
-		if time.Now().After(end) {
-			t.Fatalf("watching %q", watching)
+		return nil
+	}
+	f.mu.Unlock()
+	f.write("notes/a")
+	f.wait(app, 3) // it tries again and again
+	f.mu.Lock()
+	f.targets = f.targets[1:]
+	f.mu.Unlock()
+	f.ticks <- time.Now()
+	f.wait("other", 1)
+	time.Sleep(3 * quick)
+	f.calm(app)
+	if err := f.stop(); err != nil {
+		t.Errorf("Run = %v, but the project is not there any more", err)
+	}
+}
+
+// The folder above a tracked one has become a link to somewhere else.
+func TestDoesNotFollowLinks(t *testing.T) {
+	t.Parallel()
+	f := watch(t, quick, never, never, "sub/notes/", "docs/plan.md")
+	f.wait(app, 1)
+	other, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(other, "notes/elsewhere"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"sub", "docs"} {
+		if err := os.RemoveAll(f.path(dir)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(other, f.path(dir)); err != nil {
+			t.Fatal(err)
 		}
 	}
+	f.sweep()
+	if got := f.w.fs.WatchList(); len(got) != 0 {
+		t.Errorf("watching %q", got)
+	}
+}
+
+func TestChangedPermissionsCount(t *testing.T) {
+	t.Parallel()
+	f := watch(t, quick, never, never, "notes/", "notes/run.sh")
+	f.wait(app, 1)
+	f.calm(app)
+	n := f.count(app)
+	if err := os.Chmod(f.path("notes/run.sh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.wait(app, n+1)
+}
+
+// A save that hangs must not keep the computer from shutting down.
+func TestStopDoesNotWaitForever(t *testing.T) {
+	t.Parallel()
+	free := make(chan struct{})
+	t.Cleanup(func() { close(free) })
+	f := watchAfter(t, func(f *watched) {
+		f.w.cfg.Grace = 200 * time.Millisecond
+		f.targets = append(f.targets, target("other", f.root))
+		f.w.cfg.Save = func(key string) error {
+			f.mu.Lock()
+			f.saves = append(f.saves, key)
+			f.mu.Unlock()
+			<-free
+			return nil
+		}
+	}, quick, never, never, "notes/")
+	f.wait(app, 1)
+	start := time.Now()
+	err := f.stop()
+	if err == nil || !strings.Contains(err.Error(), app) || !strings.Contains(err.Error(), "other") {
+		t.Errorf("Run = %v, want both projects named", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("stopped after %v", d)
+	}
+	if n := f.count("other"); n != 0 {
+		t.Errorf("another save was started")
+	}
+}
+
+// What changed while the watcher was not running is saved when it starts.
+func TestStartSavesWhatChangedMeanwhile(t *testing.T) {
+	t.Parallel()
+	w := testkit.NewWorld(t)
+	w.Git.Write("notes/a", "first")
+	w.Track(w.Git, "notes")
+	w.Git.Write("notes/a", "second")
+	e := w.Engine()
+	saved := make(chan error, 1)
+	wa, err := New(Config{Quiet: quick, Longest: never, Sweep: never,
+		Projects: func() ([]Target, error) { return []Target{target(w.Git.Key, w.Git.Root, "notes/")}, nil },
+		Save: func(string) error {
+			_, err := e.Save(w.Project(e, w.Git), "save")
+			saved <- err
+			return err //nolint:wrapcheck // a test
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- wa.Run(ctx) }()
+	if err := <-saved; err != nil {
+		t.Error(err)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+	w.WantSaved(w.Git, map[string]string{"notes/a": "second"})
 }
 
 func TestSkipsWhatIsNeverSaved(t *testing.T) {

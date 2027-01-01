@@ -159,7 +159,11 @@ func SearchProblems(d *projfs.Dir, r Rules) (Warnings, error) {
 			return Warnings{errShown.Error()}, nil
 		}
 	}
-	r.Closed = nil // every save finds out anew what to leave out
+	all, err := searchRules(d.Path(), r, d.InGit())
+	if err != nil {
+		return nil, err
+	}
+	r.Closed = nil
 	want, err := searchRules(d.Path(), r, d.InGit())
 	if err != nil {
 		return nil, err
@@ -170,7 +174,10 @@ func SearchProblems(d *projfs.Dir, r Rules) (Warnings, error) {
 	}
 	if _, have, _, _, err := splitBlock(string(now)); err != nil {
 		return nil, fmt.Errorf("%s: %w", searchFile, err)
-	} else if len(have) < len(want) || !slices.Equal(have[:len(want)], want) { // the rest closes
+	} else if len(have) < len(want) || !slices.Equal(have[:len(want)], want) || slices.ContainsFunc(have[len(want):], func(closed string) bool {
+		// The next save adds what is missing here, but this leaves out too much.
+		return !slices.Contains(all, closed)
+	}) {
 		return Warnings{"the rules in .ignore for searching tracked files are out of date; the next save renews them"}, nil
 	}
 	return nil, nil

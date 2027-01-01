@@ -40,7 +40,9 @@ type Engine struct {
 	// Step runs between any two effects. Tests stop there; otherwise it is nil.
 	Step func(name string) error
 
-	canSwap func(d *projfs.Dir, rels []string) error // for tests
+	// For tests.
+	canSwap    func(d *projfs.Dir, rels []string) error
+	beforeOpen func()
 }
 
 func (e *Engine) step(name string) error {

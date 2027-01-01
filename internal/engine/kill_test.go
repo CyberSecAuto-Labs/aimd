@@ -2,7 +2,6 @@ package engine_test
 
 import (
 	"errors"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -68,6 +67,8 @@ func TestKilledProcess(t *testing.T) {
 	}
 	t.Parallel()
 	edited := files{"AGENTS.md": "agents 1", "notes/a": "local edit"}
+	// A restore's backup has the edit, but does not take the missing file for a deletion.
+	backup := files{"AGENTS.md": "agents 1", "notes/a": "local edit", "notes/b": "b 1"}
 	for command, steps := range map[string][]string{
 		"save":    {"shared", "record", "commit", "committed", "push"},
 		"restore": {"commit", "committed", "swap", "swapped", "push"},
@@ -83,9 +84,16 @@ func TestKilledProcess(t *testing.T) {
 				}
 				killAt(t, w, command, step)
 
-				if got := w.Saved(w.Git); !maps.Equal(got, trackedFiles) && !maps.Equal(got, edited) && got["notes/a"] != "local edit" {
-					t.Errorf("half a save: %q", got)
+				after := edited
+				if command == "restore" {
+					after = backup
 				}
+				if step == "shared" || step == "record" || step == "commit" {
+					w.WantSaved(w.Git, trackedFiles)
+				} else {
+					w.WantSaved(w.Git, after)
+				}
+				w.WantSaved(w.Plain, files{"todo/x": "x 1"})
 				for _, content := range []string{"a 1", "local edit"} {
 					if !slices.Contains(w.Contents(w.Git, "notes/a"), content) && !slices.Contains(contentsOf(t, w.Git), content) {
 						t.Errorf("%q is lost", content)
@@ -101,9 +109,8 @@ func TestKilledProcess(t *testing.T) {
 					t.Fatalf("second try: %v", err)
 				}
 				w.WantSaved(w.Plain, files{"todo/x": "x 2"})
-				if command == "save" {
-					w.WantSaved(w.Git, edited)
-				} else if got := w.Git.Read("notes/a") + ", " + w.Git.Read("notes/b"); got != "a 1, b 1" {
+				w.WantSaved(w.Git, after)
+				if got := w.Git.Read("notes/a") + ", " + w.Git.Read("notes/b"); command == "restore" && got != "a 1, b 1" {
 					t.Errorf("restored %q", got)
 				}
 				if here, there := headOf(t, w), testkit.Git(t, w.Remote, "rev-parse", "main"); here != strings.TrimSpace(there) {
