@@ -213,7 +213,7 @@ func (s *scan) listOne(l *listing, t history.Tracked) error {
 		l.held[p] = Unreadable
 	}
 	for _, e := range entries {
-		if s.excepted(e.Path) || (e.Path != t.Path && ignorable(e.Path)) {
+		if s.excepted(e.Path) || (e.Path != t.Path && Ignorable(e.Path)) {
 			continue
 		}
 		l.entries = append(l.entries, found{path: e.Path, folder: e.Kind == projfs.Folder, kind: e.Kind})
@@ -264,7 +264,7 @@ func (s *scan) problem(e projfs.Entry, t history.Tracked) (r Reason, held, ok bo
 
 // enter decides whether to look inside a folder, and notes why not.
 func (s *scan) enter(l *listing, e projfs.Entry, t history.Tracked) bool {
-	if s.excepted(e.Path) || (e.Path != t.Path && ignorable(e.Path)) {
+	if s.excepted(e.Path) || (e.Path != t.Path && Ignorable(e.Path)) {
 		return false
 	}
 	if history.CheckPath(e.Path) != nil {
@@ -286,9 +286,9 @@ func (s *scan) enter(l *listing, e projfs.Entry, t history.Tracked) bool {
 	return true
 }
 
-// ignorable names are never worth a word: the inside of version control, and what
+// Ignorable names are never worth a word: the inside of version control, and what
 // Finder leaves behind.
-func ignorable(p string) bool {
+func Ignorable(p string) bool {
 	switch strings.ToLower(path.Base(p)) {
 	case ".git", ".hg", ".svn", ".jj", ".bzr", "_darcs", ".ds_store":
 		return true
@@ -298,7 +298,7 @@ func ignorable(p string) bool {
 
 func insideIgnorable(p string) bool {
 	for ; p != "."; p = path.Dir(p) {
-		if ignorable(p) {
+		if Ignorable(p) {
 			return true
 		}
 	}

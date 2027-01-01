@@ -20,7 +20,7 @@ func (e *Engine) Track(paths []string) (Report, error) {
 	var in Project
 	var rels []string
 	for _, given := range paths {
-		p, rel, err := e.contentOf(given)
+		p, rel, err := e.Locate(given)
 		if err != nil {
 			return Report{Project: p}, err
 		}
@@ -98,25 +98,31 @@ func errUnreadable(found []projfs.Entry) error {
 }
 
 func (s *session) refuseName(rel string) error {
-	name := rel
-	if projfs.FoldsNames {
-		name = projfs.Fold(rel)
-	}
+	name := onThisSystem(rel)
 	first, _, _ := strings.Cut(name, "/")
 	switch {
 	case name == projfs.SearchFileName, name == ".rgignore", first == projfs.PlainStaging:
 		return fmt.Errorf("%s cannot be tracked: aimd uses it itself", rel)
-	case s.p.Git && path.Base(name) == ".gitignore":
+	case s.p.Git && isIgnoreFile(rel):
 		return fmt.Errorf("%s cannot be tracked: restoring an old version could make private files visible to git", rel)
 	}
 	return nil
 }
 
+func onThisSystem(p string) string {
+	if projfs.FoldsNames {
+		return projfs.Fold(p)
+	}
+	return p
+}
+
+func isIgnoreFile(p string) bool { return path.Base(onThisSystem(p)) == ".gitignore" }
+
 // Untrack stops saving a path, or everything tracked below it. The files stay where
 // they are, and their saved versions stay in the history. A path inside a tracked
 // folder stays hidden from git, since git cannot show a part of a hidden folder.
 func (e *Engine) Untrack(given string) (Report, error) {
-	p, rel, err := e.contentOf(given)
+	p, rel, err := e.Locate(given)
 	if err != nil {
 		return Report{Project: p}, err
 	}
@@ -135,7 +141,7 @@ func (e *Engine) Untrack(given string) (Report, error) {
 	info, before := s.info, len(s.info.Tracked)
 	info.Tracked = slices.DeleteFunc(slices.Clone(info.Tracked), func(t history.Tracked) bool { return rel == "" || under(t.Path, rel) })
 	inFolder := len(info.Tracked) == before && covered(info, rel) &&
-		!slices.ContainsFunc(info.Except, func(x string) bool { return under(rel, x) })
+		!excepted(info, rel)
 	if len(info.Tracked) == before && !inFolder {
 		return s.finishUntrack(given)
 	}
@@ -167,6 +173,11 @@ func (s *session) finishUntrack(given string) (Report, error) {
 // covered reports whether rel is tracked or inside a tracked folder.
 func covered(info history.Info, rel string) bool {
 	return slices.ContainsFunc(info.Tracked, func(t history.Tracked) bool { return under(rel, t.Path) })
+}
+
+// excepted reports whether the user untracked p inside a tracked folder.
+func excepted(info history.Info, p string) bool {
+	return slices.ContainsFunc(info.Except, func(x string) bool { return under(p, x) })
 }
 
 // under reports whether p is dir or inside it.

@@ -32,6 +32,37 @@ type Version struct {
 	Changes       []PathChange
 }
 
+// LastSave returns the newest save of a project that was not made with the verb
+// except, "" if there is none, and whether it is the project's newest of all. It
+// follows this store's own line, so a save from another machine never counts, even
+// if KeepMine joined it.
+func (s *Store) LastSave(key, except string) (id CommitID, newest bool, err error) {
+	if err := checkKey(key); err != nil {
+		return "", false, fmt.Errorf("project key %q: %w", key, err)
+	}
+	head, err := s.Head()
+	if err != nil || head == "" {
+		return "", false, err
+	}
+	out, err := s.git("rev-list", "--first-parent", "--no-commit-header",
+		"--format=%H%x00%(trailers:key=Aimd-Project,valueonly,separator=%x20)%x00%(trailers:key=Aimd-Verb,valueonly,separator=%x20)", string(head))
+	if err != nil {
+		return "", false, err
+	}
+	newest = true
+	for _, l := range strings.Split(string(out), "\n") {
+		f := strings.Split(l, "\x00")
+		if len(f) != 3 || f[1] != trailerKey(key) {
+			continue
+		}
+		if f[2] != except {
+			return CommitID(f[0]), newest, nil
+		}
+		newest = false
+	}
+	return "", false, nil
+}
+
 // Log lists the saves that changed path, newest first: a file, a folder, or
 // everything in the project for "". It includes saves from another machine that
 // KeepMine joined. A limit of 0 means all.

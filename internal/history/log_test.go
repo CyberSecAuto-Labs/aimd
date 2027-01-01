@@ -150,3 +150,34 @@ func TestVerifyRejectsUnreachableCommit(t *testing.T) {
 		t.Error("Verify accepted a commit that is no longer on the branch")
 	}
 }
+
+func TestLastSave(t *testing.T) {
+	t.Parallel()
+	s := newStore(t, testkit.NewRemote(t))
+	want := func(id history.CommitID, newest bool) {
+		t.Helper()
+		if got, is, err := s.LastSave(key, "backup"); err != nil || got != id || is != newest {
+			t.Errorf("LastSave = %s, %v, %v; want %s, %v", got, is, err, id, newest)
+		}
+	}
+	want("", false)
+	save(t, s, "other", map[string]string{"a": "1"})
+	want("", false)
+	first := save(t, s, key, map[string]string{"a": "1"})
+	save(t, s, "other", map[string]string{"a": "2"})
+	want(first, true)
+	c := change(t, s, key, map[string]string{"a": "2"})
+	c.Verb = "backup"
+	if _, _, err := s.Commit(c); err != nil {
+		t.Fatal(err)
+	}
+	want(first, false)
+	// The same files again, but this time as a save.
+	c = change(t, s, key, map[string]string{"a": "2"})
+	c.Again = true
+	again, made, err := s.Commit(c)
+	if err != nil || !made {
+		t.Fatalf("Commit: made = %v, %v", made, err)
+	}
+	want(again, true)
+}

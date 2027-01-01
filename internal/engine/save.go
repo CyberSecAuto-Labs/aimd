@@ -11,6 +11,7 @@ import (
 	"github.com/CyberSecAuto-Labs/aimd/internal/hide"
 	"github.com/CyberSecAuto-Labs/aimd/internal/history"
 	"github.com/CyberSecAuto-Labs/aimd/internal/home"
+	"github.com/CyberSecAuto-Labs/aimd/internal/projfs"
 )
 
 // Report is what a command did.
@@ -28,6 +29,8 @@ type Report struct {
 	// the project would replace. Only Track sets it.
 	OnBranches map[string][]string
 	Warnings   []string
+	// Kept lists what earlier restores replaced and aimd could not save.
+	Kept []projfs.Leftover
 }
 
 // Save saves the tracked files of a project. verb is recorded with the save.
@@ -47,7 +50,11 @@ func (e *Engine) Save(p Project, verb string) (Report, error) {
 // the save: what comes before can be thrown away, what comes after can be redone.
 // partial goes on if some tracked paths cannot be hidden from git.
 func (s *session) save(info history.Info, verb string, partial bool) (Report, error) {
-	r := Report{Project: s.p, Commit: s.head}
+	kept, err := s.tidy()
+	r := Report{Project: s.p, Commit: s.head, Kept: kept}
+	if err != nil {
+		return r, err
+	}
 
 	// Hide first. What is no longer tracked stays hidden until that is saved.
 	both := info.Tracked
@@ -63,9 +70,8 @@ func (s *session) save(info history.Info, verb string, partial bool) (Report, er
 		return r, err
 	}
 
-	var err error
 	r.Result, err = capture.Scan(capture.Input{
-		Dir: s.dir, Info: info, Last: s.files, Answers: s.record.Answers[s.p.Key],
+		Dir: s.dir, Info: info, Last: s.last, Answers: s.record.Answers[s.p.Key],
 		Ask: s.e.Ask, Write: s.e.Store.WriteBlob, Step: s.e.Step,
 	})
 	if err != nil {
@@ -84,15 +90,33 @@ func (s *session) save(info history.Info, verb string, partial bool) (Report, er
 	if err := s.e.step("commit"); err != nil {
 		return r, err
 	}
-	at, made, err := s.e.Store.Commit(history.Change{Parent: s.head, Key: s.p.Key, Info: info, Files: r.Result.Files, Verb: verb, Machine: s.e.Machine})
+	r.Made, err = s.commit(info, r.Result.Files, verb)
+	r.Commit = s.head
 	if err != nil {
-		return r, fmt.Errorf("saving: %w", err)
-	}
-	r.Commit, r.Made = at, made
-	if err := s.e.step("committed"); err != nil {
 		return r, err
 	}
 	return r, s.finish(&r, info, both)
+}
+
+// commit records files as the last save of the project.
+func (s *session) commit(info history.Info, files history.Tree, verb string) (made bool, err error) {
+	change := history.Change{Parent: s.head, Key: s.p.Key, Info: info, Files: files, Verb: verb, Machine: s.e.Machine}
+	at, made, err := s.e.Store.Commit(change)
+	if err == nil && !made && verb != backupVerb && s.replaced {
+		// The same files as in a backup, but now they are the last save.
+		change.Again = true
+		at, made, err = s.e.Store.Commit(change)
+	}
+	if err != nil {
+		return false, fmt.Errorf("saving: %w", err)
+	}
+	s.head, s.info, s.files = at, info, files
+	if verb != backupVerb {
+		s.last, s.replaced = files, false
+	} else if made {
+		s.replaced = true
+	}
+	return made, s.e.step("committed")
 }
 
 // recheck makes sure that the project and what git sees of it are still what they

@@ -19,6 +19,7 @@ type Change struct {
 	Files         Tree
 	Verb, Machine string
 	Remove        bool // take the project out of the store instead
+	Again         bool // make a save also if nothing changed
 }
 
 // Commit saves c on top of the last save. Nothing else in the store can end up in
@@ -40,7 +41,7 @@ func (s *Store) Commit(c Change) (CommitID, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	if maps.Equal(before, want) {
+	if maps.Equal(before, want) && !c.Again {
 		return parent, false, nil
 	}
 	tree, err := s.buildTree(parent, before, want)
@@ -204,9 +205,23 @@ func message(verb, name, machine, key string) string {
 	msg := fmt.Sprintf("%s: %s [%s]\n\nAimd-Verb: %s\nAimd-Machine: %s\n",
 		line(verb), line(name), line(machine), line(verb), line(machine))
 	if key != "" {
-		msg += "Aimd-Project: " + line(key) + "\n"
+		msg += "Aimd-Project: " + trailerKey(key) + "\n"
 	}
 	return msg
+}
+
+// trailerKey writes a project key so that git gives it back as it was: a folder's
+// name can have any white space.
+func trailerKey(key string) string {
+	var b strings.Builder
+	for _, c := range []byte(key) {
+		if c <= ' ' || c == '%' || c == 0x7f {
+			fmt.Fprintf(&b, "%%%02X", c)
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }
 
 // RefreshCopies makes the store's readable files and its ordinary index match the

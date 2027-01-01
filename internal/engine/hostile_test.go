@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/CyberSecAuto-Labs/aimd/internal/capture"
@@ -38,7 +39,7 @@ func link(t *testing.T, to, at string) {
 
 func headOf(t *testing.T, w *testkit.World) string {
 	t.Helper()
-	return testkit.Git(t, w.StoreDir(), "rev-parse", "main")
+	return strings.TrimSpace(testkit.Git(t, w.StoreDir(), "rev-parse", "main"))
 }
 
 // during returns an engine that runs f once, at the given step.
