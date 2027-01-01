@@ -217,6 +217,8 @@ Each problem is shown once. A notification names the project, never a file. macO
 
 **Passwords.** The service cannot type one. If Git needs one to push, saves stay on this machine until you run `aimd save` in a terminal.
 
+**Protected folders.** macOS may ask whether aimd may read your Documents, Desktop or Downloads folder, if a project is in there. Until you allow it, that project is not saved.
+
 **When to start it again.** The service keeps the `PATH` and, if it is set, the `AIMD_HOME` that you had at `aimd service start`. After changing one of them, run that again. Each `AIMD_HOME` has a service of its own.
 
 **The log.** On macOS, it is kept at about 1 MB, plus one older file. On Linux, it is in the system journal. It can name your private files: on macOS only you can read it, on Linux also the administrators of the computer.
