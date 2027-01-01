@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // PushState is what a push came to.
@@ -135,6 +136,28 @@ func (s *Store) Pending() (unpushed int, unknown bool, err error) {
 		return 0, false, fmt.Errorf("counting unpushed saves: %w", err)
 	}
 	return unpushed, unknown, nil
+}
+
+// PendingSince says when the oldest save was made that is not pushed, as of the last
+// fetch. It is zero if all are.
+func (s *Store) PendingSince() (time.Time, error) {
+	head, tip, err := s.Tips()
+	if err != nil || head == "" {
+		return time.Time{}, err
+	}
+	args := []string{"rev-list", "--reverse", string(head)}
+	if tip != "" {
+		args = append(args, "^"+string(tip))
+	}
+	out, err := s.git(args...)
+	if err != nil {
+		return time.Time{}, err
+	}
+	oldest, _, _ := strings.Cut(string(out), "\n")
+	if oldest == "" {
+		return time.Time{}, nil
+	}
+	return s.When(CommitID(oldest))
 }
 
 // Differing lists the projects whose saved files on the remote, as of the last
