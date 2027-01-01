@@ -116,3 +116,11 @@ func Tighten(dir, store string) error {
 	}
 	return nil
 }
+
+// Remove deletes a file of aimd. It may be gone already.
+func Remove(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("removing %s: %w", path, err)
+	}
+	return nil
+}
