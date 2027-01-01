@@ -32,6 +32,7 @@ const (
 	BadName
 	KindChanged
 	Deleted
+	Moved
 )
 
 func (r Reason) String() string {
@@ -47,6 +48,7 @@ func (r Reason) String() string {
 		"its name cannot be saved",
 		"changed between file and folder",
 		"deleted here, not confirmed",
+		"moved inside the project, not confirmed",
 	}[r]
 }
 
@@ -66,7 +68,10 @@ type Input struct {
 	Ask     Asker // may be nil
 	// Unrestored means that even a single missing file is only recorded after an answer.
 	Unrestored bool
-	Write      func([]byte) (history.BlobID, error)
+	// Moved lists tracked paths whose files seem to be elsewhere. That they are gone is
+	// not recorded.
+	Moved []string
+	Write func([]byte) (history.BlobID, error)
 	// Step runs after each tracked path was listed. Tests stop or interfere there.
 	Step func(name string) error
 }
@@ -401,7 +406,13 @@ func (s *scan) result(files history.Tree, l listing, respelled map[string]string
 	}
 	keep, reason := gone, Changing
 	if settled {
-		keep, reason = s.deletions(gone, fresh, l), Deleted
+		for _, p := range gone {
+			if s.moved(p) {
+				files[p], s.held[p] = s.in.Last[p], Moved
+			}
+		}
+		left := slices.DeleteFunc(slices.Clone(gone), s.moved)
+		keep, reason = s.deletions(left, fresh, l), Deleted
 	}
 	for _, p := range keep {
 		files[p] = s.in.Last[p]
@@ -437,7 +448,7 @@ func (s *scan) result(files history.Tree, l listing, respelled map[string]string
 func (s *scan) answers(files history.Tree, l listing, settled bool) map[string]home.Answer {
 	known := map[string]home.Answer{}
 	for p, a := range s.in.Answers {
-		if s.covers(p) && (l.has[p] || s.blocked(path.Dir(p)) || s.held[p] == Unreadable && s.isHeld(p) || !settled) {
+		if s.covers(p) && (l.has[p] || s.blocked(path.Dir(p)) || s.held[p] == Unreadable && s.isHeld(p) || s.moved(p) || !settled) {
 			known[p] = a
 		}
 	}
@@ -446,6 +457,10 @@ func (s *scan) answers(files history.Tree, l listing, settled bool) map[string]h
 		known[w.path] = home.Answer{Save: save, KeyBlock: w.block}
 	}
 	return known
+}
+
+func (s *scan) moved(p string) bool {
+	return slices.ContainsFunc(s.in.Moved, func(t string) bool { return under(p, t) })
 }
 
 func (s *scan) isSkipped(p string) bool { _, ok := s.skipped[p]; return ok }
