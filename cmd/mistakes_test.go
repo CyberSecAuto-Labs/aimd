@@ -306,6 +306,24 @@ func TestRestoreSaysNothingFalse(t *testing.T) {
 	wantText(t, u.ok("restore", "notes/a", "--dry-run", "--yes"), "✓ Would restore notes/a")
 }
 
+func TestRestoreWithAnUntrackedFileInside(t *testing.T) {
+	u := tracking(t)
+	version := strings.Fields(u.ok("log", "notes/a"))[0]
+	u.ok("untrack", "notes/a")
+	u.Git.Write("notes/a", "own")
+	out := u.ok("restore", "notes", "--version", version)
+	wantText(t, out, "notes/a differs from the last save and was left alone")
+	if strings.Contains(out, "the same") {
+		t.Errorf("printed:\n%s", out)
+	}
+}
+
+func TestUntrackPreviewNamesHeldFiles(t *testing.T) {
+	u := tracking(t)
+	u.Git.Write("notes/.env", "TOKEN")
+	wantText(t, u.ok("untrack", "AGENTS.md", "--dry-run"), "notes/.env is not saved")
+}
+
 // --yes answers the questions of the real command, so the preview counts with it.
 func TestDryRunWithYes(t *testing.T) {
 	u := tracking(t)

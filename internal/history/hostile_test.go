@@ -2,6 +2,7 @@ package history_test
 
 import (
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -161,10 +162,13 @@ func TestMissingContentIsWrittenAgain(t *testing.T) {
 	}
 }
 
-// remoteWith returns a remote whose main branch holds the given files.
+// remoteWith returns a remote whose main branch holds the given files, next to another
+// project that aimd saved.
 func remoteWith(t *testing.T, msg string, files map[string]string) string {
 	t.Helper()
 	remote := testkit.NewRemote(t)
+	files = maps.Clone(files)
+	files["projects/other/project.json"] = `{"format":1,"name":"other","tracked":[]}`
 	var index strings.Builder
 	for p, content := range files {
 		blob := strings.TrimSpace(testkit.GitIn(t, remote, []byte(content), "hash-object", "-w", "--stdin"))
@@ -302,4 +306,40 @@ func TestCommitIdentity(t *testing.T) {
 	if got := strings.TrimSpace(testkit.Git(t, s.Dir(), "log", "-1", "--format=%an <%ae>|%cn <%ce>", "main")); got != bot+"|"+bot {
 		t.Errorf("identity = %s", got)
 	}
+}
+
+// What did not change must be readable too, or the newest version is not saved.
+func TestDamagedUnchangedContentIsNotASave(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]string{"nothing changed": "1", "another file changed": "2"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newStore(t, testkit.NewRemote(t))
+			files := map[string]string{"a": strings.Repeat("line1234", 1<<15), "b": "1"}
+			id := save(t, s, key, files)
+			path := object(s, string(s.BlobID([]byte(files["a"]))))
+			fi, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(os.Chmod(path, 0o600), os.Truncate(path, fi.Size()/2)); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := s.Load(id, key); err != nil {
+				t.Fatal(err)
+			}
+			files["b"] = change
+			if _, made, err := s.Commit(changeOf(t, s, files)); err == nil || made {
+				t.Errorf("Commit = %v, %v", made, err)
+			}
+			if got := head(t, s); got != id {
+				t.Errorf("main moved to %s", got)
+			}
+		})
+	}
+}
+
+func changeOf(t *testing.T, s *history.Store, files map[string]string) history.Change {
+	t.Helper()
+	return change(t, s, key, files)
 }

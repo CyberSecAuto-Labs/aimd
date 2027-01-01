@@ -96,6 +96,16 @@ func InProjectGit(root string, tracked []history.Tracked) ([]string, error) {
 	return slices.Compact(found), nil // an unmerged file is listed several times
 }
 
+// Untracked returns the files that git would offer to add.
+func Untracked(root string) ([]string, error) {
+	out, err := git(root, nil, "ls-files", "--others", "--exclude-standard", "-z")
+	if err != nil {
+		return nil, err
+	}
+	// A repository inside the project is listed as a folder.
+	return slices.DeleteFunc(fields(out), func(p string) bool { return strings.HasSuffix(p, "/") }), nil
+}
+
 // gitSpelling returns the paths as Git spells them. On macOS, Git composes accents
 // that the file system may store apart, and a rule in the other form hides nothing.
 func gitSpelling(root string, paths []string) ([]string, error) {

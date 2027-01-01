@@ -231,12 +231,7 @@ func TestLoadRefusesWhatItCannotTrust(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			remote := testkit.NewRemote(t)
-			blob := strings.TrimSpace(testkit.GitIn(t, remote, []byte(project), "hash-object", "-w", "--stdin"))
-			testkit.GitIn(t, remote, []byte("100644 "+blob+" 0\tprojects/k/project.json\x00"), "update-index", "-z", "--index-info")
-			tree := strings.TrimSpace(testkit.Git(t, remote, "write-tree"))
-			testkit.Git(t, remote, "update-ref", "refs/heads/main", strings.TrimSpace(testkit.Git(t, remote, "commit-tree", tree, "-m", "x")))
-			s := newStore(t, remote)
+			s := newStore(t, remoteWith(t, "x", map[string]string{"projects/k/project.json": project}))
 			if _, _, err := s.Load(head(t, s), "k"); err == nil {
 				t.Error("Load accepted it")
 			}

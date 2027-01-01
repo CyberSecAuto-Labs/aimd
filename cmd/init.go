@@ -42,6 +42,9 @@ one with --machine.`,
 }
 
 func (a *app) setUp(address string) error {
+	if a.nameless != nil {
+		return a.nameless
+	}
 	// Commands run in any folder, so the address must mean the same everywhere.
 	if _, err := os.Stat(address); err == nil {
 		if address, err = home.Abs(address); err != nil {
@@ -70,6 +73,12 @@ func (a *app) setUp(address string) error {
 	}
 	if err := home.Tighten(a.home, a.store); err != nil {
 		return fmt.Errorf("protecting your files: %w", err)
+	}
+	// From now on, a missing one means that it was lost.
+	if old == nil && !home.HasRecord(a.home) {
+		if err := home.NewRecord().Save(a.home); err != nil {
+			return fmt.Errorf("starting the list of projects: %w", err)
+		}
 	}
 	now := home.Config{Remote: address, MachineName: a.machine}
 	if old != nil && *old == now {

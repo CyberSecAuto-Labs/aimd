@@ -129,6 +129,7 @@ type sharedEdit struct {
 	// put is what this edit last put there, valid once placed is set.
 	placed  bool
 	put     []byte
+	own     uint64            // its inode
 	from    string            // the displaced file that held base
 	refused error             // why base must stay as it is
 	kept    map[string][]byte // displaced files, with the content that was dealt with
@@ -176,10 +177,17 @@ func (e *sharedEdit) try() (bool, error) {
 	if displaced == "" {
 		return true, nil
 	}
-	got, _, err := e.d.sharedContent(e.stage, displaced)
+	got, mode, err := e.d.sharedContent(e.stage, displaced)
 	if err != nil {
 		return false, fmt.Errorf("%s was replaced by something else, now in %s: %w", e.name, e.stage.Name(), err)
 	}
+	if mode != e.mode && want != nil {
+		// Changed since it was read, perhaps to close the file to others.
+		if err := e.chmod(mode); err != nil {
+			return false, err
+		}
+	}
+	e.mode = mode
 	if e.kept == nil {
 		e.kept = map[string][]byte{}
 	}
@@ -194,6 +202,28 @@ func (e *sharedEdit) try() (bool, error) {
 	return false, nil
 }
 
+// chmod changes the permissions of what this edit put there, unless somebody else has
+// replaced it.
+func (e *sharedEdit) chmod(mode os.FileMode) error {
+	fd, err := openat(int(e.dir.Fd()), e.name, unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	path := filepath.Join(e.dir.Name(), e.name)
+	if err != nil {
+		return fmt.Errorf("opening %s: %w", path, err)
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer func() { _ = f.Close() }()
+	if st, err := stat(f); err != nil || st.Ino != e.own {
+		return err
+	}
+	if err := f.Chmod(mode); err != nil {
+		return fmt.Errorf("setting permissions of %s: %w", path, err)
+	}
+	return nil
+}
+
 // place puts want in the shared file's place, or only takes that away when want is
 // nil. It returns the name under which the file that was there is now staged.
 func (e *sharedEdit) place(want []byte, exists bool) (displaced string, err error) {
@@ -203,7 +233,10 @@ func (e *sharedEdit) place(want []byte, exists bool) (displaced string, err erro
 		if err != nil {
 			return "", err
 		}
-		err = errors.Join(f.Chmod(e.mode), flush(f), f.Close())
+		st, err := stat(f)
+		if err = errors.Join(err, f.Chmod(e.mode), flush(f), f.Close()); err == nil {
+			e.own = st.Ino
+		}
 		if err != nil {
 			return "", errors.Join(err, e.unstage(staged))
 		}
@@ -301,7 +334,7 @@ func (d *Dir) forgetShared() {
 	defer func() { _ = stage.Close() }()
 	names, _ := stage.Readdirnames(-1)
 	for _, name := range names {
-		if at, is, ok := sharedParts(name); ok && d.now().Sub(at) >= keepFor {
+		if at, is, ok := sharedParts(name); ok && d.now().Sub(at) >= keepFor+time.Second { // the name has whole seconds
 			_ = d.drop(stage, strings.TrimSuffix(name, goingSuffix), is) // stays if it changed: see ChangedCopies
 		}
 	}

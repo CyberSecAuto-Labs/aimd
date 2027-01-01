@@ -50,6 +50,18 @@ func searchPatterns(p string) []string {
 	return out
 }
 
+// patternPath returns the path that a rule made by gitPattern hides.
+func patternPath(rule string) string {
+	var sb strings.Builder
+	escaped := false
+	for _, r := range strings.TrimPrefix(rule, "/") {
+		if escaped = r == '\\' && !escaped; !escaped {
+			sb.WriteRune(r)
+		}
+	}
+	return sb.String()
+}
+
 // closingPatterns is searchPatterns for names that may contain a line break, which a
 // rule cannot hold. Its "?" may close another file too, but never opens one.
 func closingPatterns(p string) []string {
@@ -76,13 +88,13 @@ func escape(p string) string {
 	return sb.String()
 }
 
-// needsSearchFile reports whether search would miss a tracked file without help. In
-// a plain folder that only happens to names starting with a dot.
+// needsSearchFile reports whether search would miss a tracked file without help, or
+// find one it must not. In a plain folder it only misses names starting with a dot.
 func needsSearchFile(r Rules, git bool) bool {
 	if len(r.Tracked) == 0 {
 		return false
 	}
-	return git || r.Dotted || slices.ContainsFunc(r.Tracked, func(t history.Tracked) bool {
+	return git || r.Dotted || len(r.Closed) > 0 || slices.ContainsFunc(r.Tracked, func(t history.Tracked) bool {
 		return slices.ContainsFunc(strings.Split(t.Path, "/"), dotted)
 	})
 }

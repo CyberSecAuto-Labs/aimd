@@ -40,6 +40,17 @@ type Answer struct {
 
 func recordPath(dir string) string { return filepath.Join(dir, "record.json") }
 
+// HasRecord reports whether aimd's folder has a record. Init makes one.
+func HasRecord(dir string) bool {
+	_, err := os.Lstat(recordPath(dir))
+	return !errors.Is(err, os.ErrNotExist)
+}
+
+// NewRecord returns an empty record.
+func NewRecord() *Record {
+	return &Record{Format: recordFormat, Projects: map[string]Place{}, Answers: map[string]map[string]Answer{}}
+}
+
 // LoadRecord reads the record from aimd's folder. A missing file is an empty record.
 func LoadRecord(dir string) (*Record, error) {
 	path := recordPath(dir)

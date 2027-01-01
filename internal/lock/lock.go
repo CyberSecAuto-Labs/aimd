@@ -129,6 +129,12 @@ func AcquireWatchPresence(storeDir string) (*Handle, error) {
 	return acquireAt(watchLockFilePath(storeDir), Shared, DefaultTimeout)
 }
 
+// BlockWatch takes the watch-presence lock for itself, so that no `aimd watch` can
+// start. If one is running, it returns a BusyError.
+func BlockWatch(storeDir string) (*Handle, error) {
+	return acquireAt(watchLockFilePath(storeDir), Exclusive, 0)
+}
+
 // WatchRunning reports whether a live `aimd watch` holds the watch-presence lock
 // for storeDir. It probes for an exclusive lock without waiting: if a watcher
 // holds the shared lock the probe is refused (→ true); otherwise it acquires and

@@ -61,6 +61,16 @@ jobs:
       - name: Tag and release
         run: |
           tag=$(scripts/next-version.sh "$COMMIT")
+          if [ -z "$tag" ] && [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            # An earlier run may have made the tag, and then failed to start the release.
+            tag=$(git tag --points-at "$COMMIT" --list 'v*' | head -n1)
+            if [ -n "$tag" ] && ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"
+              echo "Started the release of $tag, which was missing." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            tag=
+          fi
           if [ -z "$tag" ]; then
             echo "Nothing to release." >> "$GITHUB_STEP_SUMMARY"
             exit 0

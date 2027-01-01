@@ -3,12 +3,12 @@ Whether anything changed is decided by the readable copies, not by the branch.
 Caught by: internal/history TestCommitIgnoresTheReadableCopies
 
 diff --git a/internal/history/commit.go b/internal/history/commit.go
-index 67a83ff..02a1c7f 100644
+index 3d0a0a8..d51b42c 100644
 --- a/internal/history/commit.go
 +++ b/internal/history/commit.go
-@@ -41,7 +41,12 @@ func (s *Store) Commit(c Change) (CommitID, bool, error) {
- 	if err != nil {
- 		return "", false, err
+@@ -54,7 +54,12 @@ func (s *Store) Commit(c Change) (CommitID, bool, error) {
+ 			return "", false, err
+ 		}
  	}
 -	if maps.Equal(before, want) && !c.Again {
 +	same := len(before) > 0

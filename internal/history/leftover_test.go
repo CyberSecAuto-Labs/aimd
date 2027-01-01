@@ -1,6 +1,9 @@
 package history_test
 
 import (
+	"bufio"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -92,5 +95,65 @@ func TestClearLeftoversWaits(t *testing.T) {
 		if err := s.ClearLeftovers(); err != nil || exists(p) {
 			t.Errorf("made %s ago: still there, %v", age, err)
 		}
+	}
+}
+
+func TestClearLeftoversOfAReftable(t *testing.T) {
+	t.Setenv("GIT_DEFAULT_REF_FORMAT", "reftable")
+	s := newStore(t, testkit.NewRemote(t))
+	save(t, s, key, map[string]string{"a": "1"})
+	if !exists(filepath.Join(s.Dir(), ".git", "reftable", "tables.list")) {
+		t.Skip("this git has no reftable")
+	}
+	lockFile(t, s, "reftable/tables.list.lock", time.Minute)
+	if err := s.ClearLeftovers(); err != nil {
+		t.Fatal(err)
+	}
+	save(t, s, key, map[string]string{"a": "2"})
+}
+
+// A git that outlived its aimd may hold a lock for longer, for example while the
+// computer sleeps.
+func TestClearLeftoversSparesALivingGit(t *testing.T) {
+	t.Parallel()
+	s := newStore(t, testkit.NewRemote(t))
+	if err := s.ClearLeftovers(); err != nil {
+		t.Fatal(err)
+	}
+	first := save(t, s, key, map[string]string{"a": "1"})
+	second := save(t, s, key, map[string]string{"a": "2"})
+	in, out, done := s.StartGit("update-ref", "--stdin")
+	if _, err := fmt.Fprintf(in, "start\nupdate refs/heads/main %s %s\nprepare\n", first, second); err != nil {
+		t.Fatal(err)
+	}
+	answers := bufio.NewReader(out)
+	for _, want := range []string{"start: ok\n", "prepare: ok\n"} {
+		if line, err := answers.ReadString('\n'); err != nil || line != want {
+			t.Fatalf("git said %q, %v", line, err)
+		}
+	}
+	lock := filepath.Join(s.Dir(), ".git", "refs/heads/main.lock")
+	then := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(lock, then, then); err != nil {
+		t.Fatal(err)
+	}
+	cleared := make(chan error, 1)
+	go func() { cleared <- s.ClearLeftovers() }()
+	select {
+	case err := <-cleared:
+		t.Errorf("it did not wait: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	if _, err := fmt.Fprintln(in, "commit"); err != nil {
+		t.Error(err)
+	}
+	if err := errors.Join(in.Close(), done()); err != nil {
+		t.Errorf("git: %v", err)
+	}
+	if err := <-cleared; err != nil {
+		t.Error(err)
+	}
+	if got := head(t, s); got != first {
+		t.Errorf("main is at %s, want %s", got, first)
 	}
 }

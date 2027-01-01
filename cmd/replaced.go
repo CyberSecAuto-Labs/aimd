@@ -3,6 +3,7 @@ package cmd
 import (
 	"cmp"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +23,9 @@ func (a *app) untilReplaced(ctx context.Context, l *watchLog, end func()) {
 	}
 	mine := look(program) // if there is none, whatever comes is new
 	var seen, broken os.FileInfo
+	// What does not start may only lack something that is still on its way. Ask it again,
+	// less and less often, but at least once an hour.
+	pause, left := 0, 0
 	every := time.NewTicker(cmp.Or(a.LookEvery, time.Minute))
 	defer every.Stop()
 	for {
@@ -32,14 +36,20 @@ func (a *app) untilReplaced(ctx context.Context, l *watchLog, end func()) {
 		}
 		now := look(program)
 		switch {
-		case now == nil, same(now, mine), same(now, broken):
+		case now == nil, same(now, mine):
 			seen = nil
+		case same(now, broken) && left > 0:
+			left--
 		case !same(now, seen):
 			seen = now
-		case !starts(ctx, program):
+		case !starts(ctx, program, a.store):
 			if ctx.Err() == nil {
-				broken = now
-				l.print("there is a new version of aimd, but it does not start; going on with this one")
+				if !same(now, broken) {
+					l.print("there is a new version of aimd, but it does not start; going on with this one")
+					broken, pause = now, 0
+				}
+				pause = min(2*pause+1, 60)
+				left = pause
 			}
 		case !same(look(program), now):
 			seen = nil
@@ -65,11 +75,21 @@ func look(program string) os.FileInfo {
 	return fi
 }
 
-// starts reports whether the program runs and knows how to be a service. An old one does
-// not, and would end at once every time the system starts it.
-func starts(ctx context.Context, program string) bool {
+// starts reports whether the program can be the service, with the store and the projects
+// that there are. If not, it would end at once every time the system starts it.
+func starts(ctx context.Context, program, store string) bool {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, program, "watch", "--service", "--log", "x", "--help").Output() //nolint:gosec // the program this is an older version of
-	return err == nil && strings.Contains(string(out), "aimd")
+	try := func(last ...string) (string, error) {
+		args := append([]string{"watch", "--service", "--log", "x", "--store", store}, last...)
+		out, err := exec.CommandContext(ctx, program, args...).Output() //nolint:gosec // another version of this program
+		return string(out), err                                         //nolint:wrapcheck // only looked at below
+	}
+	out, err := try("--check")
+	var failed *exec.ExitError
+	if errors.As(err, &failed) && strings.Contains(string(failed.Stderr), "unknown flag: --check") {
+		// An older one. It is enough if it knows the other flags.
+		out, err = try("--help")
+	}
+	return err == nil && strings.Contains(out, "aimd")
 }

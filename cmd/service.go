@@ -142,7 +142,7 @@ func (a *app) untilReady(s *service.Service) error {
 		if err != nil {
 			return err //nolint:wrapcheck // says what happened
 		}
-		if st.Running && st.PID == now.PID {
+		if st.Running && st.PID == now.PID && now.Problem == "" {
 			return nil
 		}
 	}
@@ -231,6 +231,8 @@ func (a *app) serviceStatus() error {
 	case !st.Installed && !st.Running:
 		a.plain("The service is off. `aimd service start` turns it on")
 		return nil
+	case st.Running && st.PID == now.PID && now.Problem != "":
+		a.bad("aimd runs in the background, but cannot save: %s", now.Problem)
 	case st.Running && st.PID == now.PID:
 		version := ""
 		if now.Version != "" {

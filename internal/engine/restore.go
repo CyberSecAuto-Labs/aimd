@@ -196,8 +196,8 @@ func (w *restoring) choose(req RestoreRequest) (err error) {
 // trackAgain adds a path that was untracked since that version. Restored without
 // that, it would be visible to git.
 func (w *restoring) trackAgain(rel string, then history.Info) error {
-	if i := slices.IndexFunc(w.info.Except, func(x string) bool { return under(rel, x) }); i >= 0 {
-		if x := w.info.Except[i]; x != rel {
+	if i := slices.IndexFunc(w.info.Except, func(x string) bool { return underSpelled(rel, x) }); i >= 0 {
+		if x := w.info.Except[i]; onThisSystem(x) != onThisSystem(rel) {
 			return fmt.Errorf("%s is inside %s, which you untracked; restore that instead", rel, x)
 		}
 		w.info.Except = slices.Delete(slices.Clone(w.info.Except), i, i+1)
@@ -217,7 +217,7 @@ func (w *restoring) trackAgain(rel string, then history.Info) error {
 		if err := w.refuseName(add.Path); err != nil {
 			return err
 		}
-		w.info.Tracked = slices.DeleteFunc(slices.Clone(w.info.Tracked), func(old history.Tracked) bool { return under(old.Path, add.Path) })
+		w.info.Tracked = w.without(w.info.Tracked, add.Path)
 		w.info.Tracked = append(w.info.Tracked, add)
 	}
 	return nil
@@ -274,6 +274,14 @@ func (w *restoring) plan(rels []string) error {
 	}
 	if err := w.leaveToGit(); err != nil {
 		return err
+	}
+	// Half a folder of one version and half of another helps nobody.
+	blobs := map[history.BlobID]bool{}
+	for _, p := range slices.Concat(slices.Collect(maps.Keys(w.replace)), w.create) {
+		blobs[w.source[p].Blob] = true
+	}
+	if err := w.e.Store.CheckBlobs(blobs); err != nil {
+		return fmt.Errorf("reading the saved files: %w", err)
 	}
 	if len(w.replace)+len(w.create) == 0 || w.e.DryRun { // finding out takes writing
 		return nil
@@ -623,7 +631,7 @@ func (w *restoring) searchable() error {
 // look compares the project with the last save without saving or asking anything.
 func (s *session) look(info history.Info, ask capture.Asker) (capture.Result, error) {
 	r, err := capture.Scan(capture.Input{
-		Dir: s.dir, Info: info, Last: s.last, Answers: s.record.Answers[s.p.Key], Ask: ask,
+		Dir: s.dir, Info: info, Last: s.last, Answers: s.knownAnswers(), Moved: s.moved, Ask: ask,
 		Unrestored: s.record.Projects[s.p.Key].Unrestored,
 		Write:      func(b []byte) (history.BlobID, error) { return s.e.Store.BlobID(b), nil },
 	})

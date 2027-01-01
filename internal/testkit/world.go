@@ -17,7 +17,6 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/CyberSecAuto-Labs/aimd/internal/capture"
 	"github.com/CyberSecAuto-Labs/aimd/internal/engine"
 	"github.com/CyberSecAuto-Labs/aimd/internal/history"
 	"github.com/CyberSecAuto-Labs/aimd/internal/home"
@@ -40,7 +39,7 @@ type World struct {
 	Plain  *Folder
 	// Now is the time the engine sees.
 	Now time.Time
-	Ask capture.Asker
+	Ask engine.Asker
 }
 
 // NewWorld returns a world in which nothing is tracked yet.

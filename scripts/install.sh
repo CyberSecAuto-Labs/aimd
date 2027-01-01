@@ -22,7 +22,8 @@ if command -v dpkg >/dev/null 2>&1; then
 	install_cmd="dpkg -i"
 elif command -v rpm >/dev/null 2>&1; then
 	fmt=rpm
-	install_cmd="rpm -i"
+	# Like dpkg, this also replaces the installed version, whichever that is.
+	install_cmd="rpm -U --oldpackage --replacepkgs"
 else
 	echo "no supported package manager found (need dpkg or rpm)" >&2
 	exit 1

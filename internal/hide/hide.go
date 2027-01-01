@@ -32,6 +32,10 @@ type Rules struct {
 	// Partial hides what can be hidden, even if some of it stays visible. Without
 	// it, one visible path takes everything back.
 	Partial bool
+	// Past returns other paths that aimd hid here before. Git may see them again once
+	// they are not tracked any more. Every other line in aimd's block stays: another
+	// aimd may have put it there. Without Past, no line counts as another's.
+	Past func() ([]string, error)
 }
 
 // Warnings are things the user should know that did not stop the work.
@@ -98,6 +102,39 @@ func Verify(d *projfs.Dir, tracked []history.Tracked) error {
 		return &VisibleError{Paths: reported(visible)}
 	}
 	return nil
+}
+
+// Others returns the paths that aimd's block hides although they are not tracked, such
+// as those of an aimd with another folder.
+func Others(d *projfs.Dir, tracked []history.Tracked) ([]string, error) {
+	if !d.InGit() {
+		return nil, nil
+	}
+	now, err := d.ReadShared(projfs.Exclude)
+	if err != nil {
+		return nil, fmt.Errorf("reading the exclude file: %w", err)
+	}
+	_, entries, _, _, err := splitBlock(string(now))
+	if err != nil {
+		return nil, fmt.Errorf("the exclude file: %w", err)
+	}
+	var others []string
+	for _, e := range entries {
+		p := patternPath(e)
+		if e != "/"+searchFile && !slices.ContainsFunc(tracked, func(t history.Tracked) bool {
+			return strings.HasPrefix(onThisSystem(p)+"/", onThisSystem(t.Path)+"/")
+		}) {
+			others = append(others, p)
+		}
+	}
+	return others, nil
+}
+
+func onThisSystem(p string) string {
+	if projfs.FoldsNames {
+		return projfs.Fold(p)
+	}
+	return p
 }
 
 // Searchable lists the tracked paths in the root .ignore, so that search finds them
@@ -300,16 +337,46 @@ func hideFromGit(d *projfs.Dir, r Rules, searchFileIsOurs bool) error {
 	if err != nil {
 		return err
 	}
+	others, err := r.others(d, change.old, entries)
+	if err != nil {
+		return err
+	}
 	_, err = edit(d, projfs.Exclude, func(old []string) []string {
 		// A rule for a file can still work where the one for its folder does not.
 		return append(slices.Clone(entries), slices.DeleteFunc(slices.Clone(old), func(e string) bool {
-			return slices.Contains(entries, e) || !slices.ContainsFunc(shown, func(dir string) bool { return strings.HasPrefix(e, dir+"/") })
+			return slices.Contains(entries, e) || !slices.Contains(others, e) &&
+				!slices.ContainsFunc(shown, func(dir string) bool { return strings.HasPrefix(e, dir+"/") })
 		})...)
 	})
 	if err == nil && len(visible) > 0 {
 		return &VisibleError{Paths: reported(visible)}
 	}
 	return err
+}
+
+// others returns the lines in old that are not aimd's to remove.
+func (r Rules) others(d *projfs.Dir, old, entries []string) ([]string, error) {
+	if r.Past == nil {
+		return nil, nil
+	}
+	without := func(lines, known []string) []string {
+		return slices.DeleteFunc(slices.Clone(lines), func(e string) bool {
+			return slices.ContainsFunc(known, func(k string) bool { return onThisSystem(e) == onThisSystem(k) })
+		})
+	}
+	left := without(old, append(slices.Clone(entries), "/"+searchFile))
+	if len(left) == 0 {
+		return nil, nil
+	}
+	past, err := r.Past()
+	if err != nil {
+		return nil, err
+	}
+	known, err := gitPatterns(d.Path(), past)
+	if err != nil {
+		return nil, err
+	}
+	return without(left, known), nil
 }
 
 func gitPatterns(root string, paths []string) ([]string, error) {
